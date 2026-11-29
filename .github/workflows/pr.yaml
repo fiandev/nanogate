@@ -1,0 +1,70 @@
+name: PR
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go test & build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Check go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
+      - name: Test (race)
+        run: go test -race ./...
+
+      - name: Build
+        run: go build -o /tmp/nanogate ./cmd/nanogate
+
+      - name: Smoke test binary
+        run: /tmp/nanogate --help
+
+  npm:
+    name: Validate npm wrapper
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax
+        run: node --check npm/bin/nanogate.js && node --check npm/install.js
+
+      - name: Check platform mapping
+        run: node npm/test-mapping.js
+
+      - name: Pack dry run
+        working-directory: npm
+        run: npm pack --dry-run
