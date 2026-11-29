@@ -5,9 +5,15 @@ description: Build and run NanoGate with your first MCP server in a few minutes.
 
 NanoGate is an **MCP Gateway** written in Go. It sits between your LLM client (Claude Desktop, Cursor, or a custom agent) and multiple downstream MCP servers (`stdio` or HTTP/SSE), exposing all of their tools, resources, and prompts through a single MCP endpoint.
 
-## 1. Build NanoGate
+## 1. Install NanoGate
 
-Clone the repository and build the binary:
+Install the prebuilt binary:
+
+```sh
+curl -fsSL https://nanogate.fiandev.com/install | sh
+```
+
+Or build from source (requires Go 1.27.1 or newer):
 
 ```sh
 git clone https://github.com/fiandev/nanogate
@@ -15,11 +21,11 @@ cd nanogate
 make build
 ```
 
-This compiles `./cmd/nanogate` into `bin/nanogate`.
+This compiles `./cmd/nanogate` into `bin/nanogate` — if you built from source, use `./bin/nanogate` in the commands below instead of `nanogate`.
 
 ## 2. Create `nanogate.yaml`
 
-Create a `nanogate.yaml` file in the repository root (or copy `configs/default.yaml.example`):
+Create a `nanogate.yaml` file (or copy `configs/default.yaml.example` from the repository):
 
 ```yaml
 gateway:
@@ -44,7 +50,7 @@ mcp_servers:
 Run NanoGate from your terminal to verify that it probes your downstream servers and builds its capability cache:
 
 ```sh
-./bin/nanogate -config nanogate.yaml
+nanogate -config nanogate.yaml
 ```
 
 On startup, NanoGate probes each configured server concurrently, caches its capabilities, stops lazy `stdio` children right away, and prints a summary to `stderr`:
@@ -63,7 +69,7 @@ Client Config (Claude Desktop / Cursor):
 {
   "mcpServers": {
     "nanogate": {
-      "command": "/absolute/path/to/bin/nanogate",
+      "command": "/absolute/path/to/nanogate",
       "args": [
         "-config",
         "/absolute/path/to/nanogate.yaml"
@@ -83,7 +89,7 @@ Instead of configuring every MCP server individually inside Claude Desktop or Cu
 {
   "mcpServers": {
     "nanogate": {
-      "command": "/absolute/path/to/bin/nanogate",
+      "command": "/absolute/path/to/nanogate",
       "args": ["-config", "/absolute/path/to/nanogate.yaml"]
     }
   }

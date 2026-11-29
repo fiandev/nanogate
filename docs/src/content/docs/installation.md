@@ -9,6 +9,23 @@ description: Requirements, building from source, Make targets, and environment s
 - **Make**: optional, for convenience targets in `Makefile`
 - **Child server runtimes**: whatever your configured `stdio` MCP servers require (for example Node.js/`npx`, `uvx`, `python3`, or Docker)
 
+## Quick install (Linux and macOS)
+
+```sh
+curl -fsSL https://nanogate.fiandev.com/install | sh
+```
+
+This downloads the matching prebuilt binary for your OS and CPU from the latest GitHub Release, verifies its SHA-256 checksum, and installs it to `/usr/local/bin` (or `~/.local/bin` when that is not writable).
+
+Pin a version or change the install directory (note: the variable goes on `sh`, not on `curl`):
+
+```sh
+curl -fsSL https://nanogate.fiandev.com/install | NANOGATE_VERSION=0.1.0 sh
+curl -fsSL https://nanogate.fiandev.com/install | NANOGATE_BIN_DIR=~/.local/bin sh
+```
+
+Windows users: download the `.exe` from the [GitHub Releases page](https://github.com/fiandev/nanogate/releases).
+
 ## Build from source
 
 ```sh
