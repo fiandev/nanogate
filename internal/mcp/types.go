@@ -196,6 +196,16 @@ type InitializeParams struct {
 	ClientInfo      Implementation `json:"clientInfo"`
 }
 
+// MarshalJSON ensures Capabilities never serializes as null when nil.
+func (p InitializeParams) MarshalJSON() ([]byte, error) {
+	type alias InitializeParams
+	a := alias(p)
+	if a.Capabilities == nil {
+		a.Capabilities = map[string]any{}
+	}
+	return json.Marshal(a)
+}
+
 // InitializeResult is returned by the server in response to initialize.
 type InitializeResult struct {
 	ProtocolVersion string             `json:"protocolVersion"`

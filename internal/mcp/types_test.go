@@ -428,24 +428,34 @@ func TestMCPTypesRoundTrip(t *testing.T) {
 }
 
 func TestInitializeParamsCapabilitiesObject(t *testing.T) {
-	b, err := json.Marshal(InitializeParams{
-		ProtocolVersion: "2024-11-05",
-		Capabilities:    map[string]any{},
-		ClientInfo:      Implementation{Name: "nanogate", Version: "0.1.0"},
-	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
+	for _, tc := range []struct {
+		name string
+		caps map[string]any
+	}{
+		{name: "empty", caps: map[string]any{}},
+		{name: "nil", caps: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := json.Marshal(InitializeParams{
+				ProtocolVersion: "2024-11-05",
+				Capabilities:    tc.caps,
+				ClientInfo:      Implementation{Name: "nanogate", Version: "0.1.0"},
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
 
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(b, &obj); err != nil {
-		t.Fatalf("unmarshal object: %v", err)
-	}
-	raw, ok := obj["capabilities"]
-	if !ok {
-		t.Fatalf("capabilities key missing in %s", b)
-	}
-	if string(raw) != "{}" {
-		t.Fatalf("capabilities = %s, want {}", raw)
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(b, &obj); err != nil {
+				t.Fatalf("unmarshal object: %v", err)
+			}
+			raw, ok := obj["capabilities"]
+			if !ok {
+				t.Fatalf("capabilities key missing in %s", b)
+			}
+			if string(raw) != "{}" {
+				t.Fatalf("capabilities = %s, want {}", raw)
+			}
+		})
 	}
 }
