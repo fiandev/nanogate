@@ -1,0 +1,799 @@
+---
+const servers = [
+  { name: 'filesystem', tag: 'stdio' },
+  { name: 'memory', tag: 'stdio' },
+  { name: 'github', tag: 'http' },
+  { name: 'browser', tag: 'stdio' },
+  { name: 'postgres', tag: 'stdio' },
+  { name: 'weather', tag: 'stdio' },
+  { name: 'slack', tag: 'http' },
+  { name: 'search', tag: 'stdio' },
+  { name: 'notion', tag: 'stdio' },
+];
+const GX = 440;
+const GY = 210;
+const CX = 640;
+const nodes = servers.map((s, i) => {
+  const y = 34 + i * 44;
+  return { ...s, y, d: `M${GX} ${GY} C ${GX + 110} ${GY}, ${CX - 110} ${y}, ${CX} ${y}` };
+});
+
+const features = [
+  {
+    title: 'Lazy loading',
+    body: 'stdio children are spawned on the first tool, resource, or prompt call — never kept resident at startup.',
+    icon: '<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
+    span: 'wide',
+  },
+  {
+    title: 'Idle pruning',
+    body: 'Unused children are gracefully stopped after idle_timeout_seconds and respawned on demand.',
+    icon: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  },
+  {
+    title: 'Capability caching',
+    body: 'tools/list, resources/list and prompts/list are answered from memory in microseconds — no child is woken.',
+    icon: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
+  },
+  {
+    title: 'Fault isolation',
+    body: 'A crashing child fails only that one call. The gateway stays up and respawns the child next time.',
+    icon: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+    span: 'wide',
+  },
+  {
+    title: 'Protocol translation',
+    body: 'Speak stdio or HTTP/SSE northbound while routing to local stdio and remote HTTP/SSE servers southbound.',
+    icon: '<path d="M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22"/><path d="m18 2 4 4-4 4"/><path d="M2 6h1.9c1.5 0 2.9.9 3.6 2.2"/><path d="M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8"/><path d="m18 14 4 4-4 4"/>',
+    span: 'wide',
+  },
+  {
+    title: 'Zero-collision namespacing',
+    body: 'Set namespace_prefix per server or let NanoGate resolve clashes automatically — stripped transparently before forwarding.',
+    icon: '<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>',
+  },
+];
+
+const stats = [
+  { value: 10, prefix: '<', suffix: 'ms', label: 'routing overhead per request' },
+  { value: 100, prefix: '', suffix: '+', label: 'downstream MCP servers' },
+  { value: 50, prefix: '', suffix: '+', label: 'concurrent tool calls' },
+  { value: 0, prefix: '', suffix: '', label: 'idle processes left running' },
+];
+
+const steps = [
+  {
+    k: '01',
+    title: 'Probe & cache',
+    body: 'At startup NanoGate asks every server once for its capabilities and stores them in an in-memory registry.',
+    code: 'registry ← tools · resources · prompts',
+  },
+  {
+    k: '02',
+    title: 'Spawn on demand',
+    body: 'The first tools/call for a server spawns its process, strips the namespace, and streams the result back unbuffered.',
+    code: 'fs_read_file → filesystem.read_file',
+  },
+  {
+    k: '03',
+    title: 'Prune when idle',
+    body: 'No calls for idle_timeout_seconds? The child is stopped gracefully. Its tools stay listed — it just costs nothing.',
+    code: 'idle 300s → SIGTERM · RAM freed',
+  },
+];
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const link = (p: string) => `${base}${p}`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NanoGate — One MCP endpoint for every MCP server</title>
+    <meta name="description" content="NanoGate multiplexes dozens of MCP servers behind a single endpoint. Lazy-loaded, capability-cached, idle-pruned, written in Go." />
+    <meta name="theme-color" content="#09090b" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div class="bg" aria-hidden="true">
+      <div class="aurora a1"></div>
+      <div class="aurora a2"></div>
+      <div class="aurora a3"></div>
+      <div class="grid"></div>
+      <div class="grain"></div>
+    </div>
+
+    <!-- NAV -->
+    <header class="nav">
+      <a href={link('/')} class="brand">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <defs>
+              <linearGradient id="lg" x1="0" y1="0" x2="32" y2="32">
+                <stop offset="0" stop-color="#f4f4f5" />
+                <stop offset="1" stop-color="#71717a" />
+              </linearGradient>
+            </defs>
+            <rect x="1.5" y="1.5" width="29" height="29" rx="9" stroke="url(#lg)" stroke-width="2" />
+            <path d="M9 22V10l14 12V10" stroke="url(#lg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </span>
+        NanoGate
+      </a>
+      <nav class="links">
+        <a href={link('/getting-started/')}>Docs</a>
+        <a href={link('/concepts/architecture/')}>Concepts</a>
+        <a href={link('/guides/stdio-mode/')}>Guides</a>
+        <a href={link('/reference/configuration/')}>Reference</a>
+        <a href={link('/roadmap/')}>Roadmap</a>
+      </nav>
+      <div class="nav-cta">
+        <a class="icon-btn" href="https://github.com/fiandev/nanogate" aria-label="GitHub">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.37-3.87-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+        </a>
+        <a class="btn btn-sm" href={link('/getting-started/')}>Get started</a>
+      </div>
+    </header>
+
+    <main>
+      <!-- HERO -->
+      <section class="hero">
+        <div class="hero-copy">
+          <a class="pill reveal" href={link('/roadmap/')}>
+            <span class="pill-dot"></span>
+            MCP Gateway · written in Go
+            <span class="pill-arrow">→</span>
+          </a>
+          <h1 class="reveal" style="--d:80ms">
+            One gateway.<br />
+            <em>Every</em> MCP server.<br />
+            <span class="muted">Almost no RAM.</span>
+          </h1>
+          <p class="lede reveal" style="--d:160ms">
+            NanoGate multiplexes dozens of MCP servers behind a single endpoint — lazy-loaded,
+            capability-cached and idle-pruned, so your LLM sees every tool while your machine runs only
+            the ones in use.
+          </p>
+          <div class="cta reveal" style="--d:240ms">
+            <a class="btn" href={link('/getting-started/')}>
+              Get started
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+            <a class="btn btn-ghost" href={link('/concepts/architecture/')}>How it works</a>
+          </div>
+          <button class="install reveal" style="--d:320ms" data-copy="git clone https://github.com/fiandev/nanogate && cd nanogate && make build">
+            <span class="prompt">$</span>
+            <code>git clone github.com/fiandev/nanogate && make build</code>
+            <span class="copy-label">Copy</span>
+          </button>
+        </div>
+
+        <div class="hero-viz reveal" style="--d:200ms">
+          <div class="viz-card">
+            <div class="viz-head">
+              <span class="dots"><i></i><i></i><i></i></span>
+              <span class="viz-title">live · gateway topology</span>
+              <span class="viz-ram"><span id="ram">0</span> MB resident</span>
+            </div>
+            <svg class="viz" viewBox="0 0 800 420" role="img" aria-label="LLM client connected through NanoGate to many MCP servers, only a few active">
+              <defs>
+                <linearGradient id="wire" x1="0" x2="1">
+                  <stop offset="0" stop-color="#e4e4e7" />
+                  <stop offset="1" stop-color="#71717a" />
+                </linearGradient>
+                <radialGradient id="core" cx="50%" cy="50%" r="50%">
+                  <stop offset="0" stop-color="#f4f4f5" stop-opacity=".7" />
+                  <stop offset=".55" stop-color="#a1a1aa" stop-opacity=".2" />
+                  <stop offset="1" stop-color="#71717a" stop-opacity="0" />
+                </radialGradient>
+                <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+                  <feGaussianBlur stdDeviation="3" result="b" />
+                  <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+                </filter>
+              </defs>
+
+              <!-- client -->
+              <path id="p-client" d="M170 210 L360 210" class="wire wire-main" />
+              <circle r="3" class="packet" filter="url(#glow)">
+                <animateMotion dur="1.6s" repeatCount="indefinite"><mpath href="#p-client" /></animateMotion>
+              </circle>
+              <circle r="3" class="packet" filter="url(#glow)">
+                <animateMotion dur="1.6s" begin="0.8s" repeatCount="indefinite"><mpath href="#p-client" /></animateMotion>
+              </circle>
+              <g transform="translate(40 172)">
+                <rect width="130" height="76" rx="16" class="node-client" />
+                <text x="65" y="33" class="t-label" text-anchor="middle">LLM client</text>
+                <text x="65" y="53" class="t-sub" text-anchor="middle">Claude · Cursor · agent</text>
+              </g>
+
+              <!-- children wires -->
+              {nodes.map((n, i) => (
+                <g class="child" data-i={i}>
+                  <path id={`p-${i}`} d={n.d} class="wire" />
+                  <circle r="2.5" class="packet child-packet" filter="url(#glow)">
+                    <animateMotion dur="1.4s" repeatCount="indefinite"><mpath href={`#p-${i}`} /></animateMotion>
+                  </circle>
+                  <g transform={`translate(${CX} ${n.y - 15})`}>
+                    <rect width="132" height="30" rx="9" class="node-child" />
+                    <circle cx="15" cy="15" r="3.5" class="status" />
+                    <text x="28" y="19.5" class="t-child">{n.name}</text>
+                    <text x="122" y="19.5" class="t-tag" text-anchor="end">{n.tag}</text>
+                  </g>
+                </g>
+              ))}
+
+              <!-- gateway core -->
+              <circle cx="400" cy="210" r="92" fill="url(#core)" class="core-glow" />
+              <circle cx="400" cy="210" r="62" class="ring ring-1" />
+              <circle cx="400" cy="210" r="48" class="ring ring-2" />
+              <g transform="translate(400 210)">
+                <rect x="-42" y="-42" width="84" height="84" rx="22" class="node-gate" />
+                <path d="M-13 13V-13l26 26V-13" stroke="url(#wire)" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+              </g>
+              <text x="400" y="330" class="t-label" text-anchor="middle">NanoGate</text>
+              <text x="400" y="350" class="t-sub" text-anchor="middle">cache · route · prune</text>
+            </svg>
+            <div class="viz-legend">
+              <span><i class="lg-on"></i>active (spawned on call)</span>
+              <span><i class="lg-off"></i>sleeping (still listed, 0 MB)</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- STATS -->
+      <section class="stats">
+        {stats.map((s, i) => (
+          <div class="stat reveal" style={`--d:${i * 80}ms`}>
+            <div class="stat-v">
+              <span>{s.prefix}</span><span class="count" data-to={s.value}>0</span><span>{s.suffix}</span>
+            </div>
+            <div class="stat-l">{s.label}</div>
+          </div>
+        ))}
+      </section>
+
+      <!-- PROBLEM -->
+      <section class="section split">
+        <div class="reveal">
+          <span class="eyebrow">The problem</span>
+          <h2>Fifty MCP servers.<br /><em>Fifty</em> runtimes eating your RAM.</h2>
+          <p class="body">
+            Every stdio MCP server is its own Node or Python process, often tens to hundreds of megabytes
+            each. Wire 50 of them straight into your client and all 50 sit resident — even if you only touch
+            two this session.
+          </p>
+          <p class="body">
+            NanoGate keeps every tool <strong>discoverable</strong> while keeping idle processes
+            <strong>off your system</strong>.
+          </p>
+        </div>
+        <div class="compare reveal" style="--d:120ms">
+          <div class="cmp-row">
+            <div class="cmp-head">
+              <span>Direct connections</span>
+              <span class="cmp-num bad">50 processes</span>
+            </div>
+            <div class="bar"><div class="fill fill-bad" style="--w:100%"></div></div>
+            <div class="cells">
+              {Array.from({ length: 50 }).map(() => <i class="cell on-bad"></i>)}
+            </div>
+          </div>
+          <div class="cmp-row">
+            <div class="cmp-head">
+              <span>Through NanoGate</span>
+              <span class="cmp-num good">gateway + 3 active</span>
+            </div>
+            <div class="bar"><div class="fill fill-good" style="--w:9%"></div></div>
+            <div class="cells">
+              {Array.from({ length: 50 }).map((_, i) => <i class={`cell ${[4, 17, 31].includes(i) ? 'on-good' : ''}`}></i>)}
+            </div>
+          </div>
+          <p class="cmp-note">Illustrative — actual savings depend on which servers you run and how often.</p>
+        </div>
+      </section>
+
+      <!-- FEATURES -->
+      <section class="section">
+        <div class="section-head reveal">
+          <span class="eyebrow">Features</span>
+          <h2>Small binary. <em>Big</em> leverage.</h2>
+          <p class="body center">Everything an MCP client needs from one endpoint, with none of the idle weight.</p>
+        </div>
+        <div class="bento">
+          {features.map((f, i) => (
+            <article class={`card reveal ${f.span === 'wide' ? 'wide' : ''}`} style={`--d:${i * 70}ms`}>
+              <div class="card-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" set:html={f.icon} />
+              </div>
+              <h3>{f.title}</h3>
+              <p>{f.body}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <!-- LIFECYCLE -->
+      <section class="section">
+        <div class="section-head reveal">
+          <span class="eyebrow">Lifecycle</span>
+          <h2>Cached. Spawned. <em>Pruned.</em></h2>
+        </div>
+        <ol class="steps">
+          {steps.map((s, i) => (
+            <li class="step reveal" style={`--d:${i * 100}ms`}>
+              <span class="step-k">{s.k}</span>
+              <h3>{s.title}</h3>
+              <p>{s.body}</p>
+              <code>{s.code}</code>
+            </li>
+          ))}
+        </ol>
+      </section>
+
+      <!-- CONFIG -->
+      <section class="section split config">
+        <div class="reveal">
+          <span class="eyebrow">Configuration</span>
+          <h2>One YAML file.<br /><em>That's</em> the whole setup.</h2>
+          <p class="body">
+            Declare your servers, pick a northbound protocol, and point your client at NanoGate. Secrets
+            are pulled from <code class="inline">{'${ENV}'}</code> — never written to disk.
+          </p>
+          <ul class="checks">
+            <li>stdio or HTTP/SSE in both directions</li>
+            <li>Bearer / API-key auth for HTTP mode</li>
+            <li>Per-server namespace prefixes</li>
+            <li>Structured logs to stderr only</li>
+          </ul>
+          <a class="btn btn-ghost" href={link('/reference/configuration/')}>Configuration reference →</a>
+        </div>
+        <div class="term reveal" style="--d:120ms">
+          <div class="term-head">
+            <span class="dots"><i></i><i></i><i></i></span>
+            <span class="term-file">nanogate.yaml</span>
+          </div>
+<pre><code><span class="k">gateway</span>:
+  <span class="k">northbound_protocol</span>: <span class="s">stdio</span>   <span class="c"># stdio | http</span>
+  <span class="k">optimization</span>:
+    <span class="k">idle_timeout_seconds</span>: <span class="n">300</span>
+
+<span class="k">mcp_servers</span>:
+- <span class="k">name</span>: <span class="s">local_filesystem</span>
+    <span class="k">protocol</span>: <span class="s">stdio</span>
+    <span class="k">command</span>: <span class="s">"npx"</span>
+    <span class="k">args</span>: [<span class="s">"-y"</span>, <span class="s">"@modelcontextprotocol/server-filesystem"</span>, <span class="s">"/tmp"</span>]
+    <span class="k">namespace_prefix</span>: <span class="s">"fs_"</span>
+
+- <span class="k">name</span>: <span class="s">github</span>
+    <span class="k">protocol</span>: <span class="s">http</span>
+    <span class="k">url</span>: <span class="s">"https://mcp.example.com/sse"</span>
+    <span class="k">auth_token</span>: <span class="s">"xxxxxxxx"</span></code></pre>
+        </div>
+      </section>
+
+      <!-- CTA -->
+      <section class="final reveal">
+        <div class="final-glow" aria-hidden="true"></div>
+        <h2>Give your LLM <em>every</em> tool.<br />Give your laptop a break.</h2>
+        <p class="body center">Build it in under a minute. Point your client at one endpoint. Done.</p>
+        <div class="cta center">
+          <a class="btn" href={link('/getting-started/')}>Read the quickstart</a>
+          <a class="btn btn-ghost" href="https://github.com/fiandev/nanogate">Star on GitHub</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="brand small">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none"><rect x="1.5" y="1.5" width="29" height="29" rx="9" stroke="url(#lg)" stroke-width="2" /><path d="M9 22V10l14 12V10" stroke="url(#lg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </span>
+        NanoGate
+      </div>
+      <nav>
+        <a href={link('/getting-started/')}>Getting started</a>
+        <a href={link('/guides/security/')}>Security</a>
+        <a href={link('/guides/troubleshooting/')}>Troubleshooting</a>
+        <a href={link('/reference/cli/')}>CLI</a>
+        <a href="https://github.com/fiandev/nanogate">GitHub</a>
+      </nav>
+      <span class="copy">© {new Date().getFullYear()} NanoGate · MIT</span>
+    </footer>
+
+    <script>
+      // Reveal on scroll
+      const io = new IntersectionObserver(
+        (entries) => {
+          for (const e of entries) {
+            if (e.isIntersecting) {
+              e.target.classList.add('in');
+              io.unobserve(e.target);
+            }
+          }
+        },
+        { threshold: 0.15, rootMargin: '0px 0px -40px 0px' },
+      );
+      document.querySelectorAll('.reveal').forEach((el) => io.observe(el));
+
+      // Count-up stats
+      const countIO = new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const el = e.target as HTMLElement;
+          const to = Number(el.dataset.to);
+          const t0 = performance.now();
+          const tick = (t: number) => {
+            const p = Math.max(0, Math.min(1, (t - t0) / 1400));
+            el.textContent = String(Math.round(to * (1 - Math.pow(1 - p, 3))));
+            if (p < 1) requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+          countIO.unobserve(el);
+        }
+      });
+      document.querySelectorAll('.count').forEach((el) => countIO.observe(el));
+
+      // Copy install command
+      document.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(btn.dataset.copy ?? '');
+            const label = btn.querySelector('.copy-label');
+            if (label) {
+              label.textContent = 'Copied';
+              btn.classList.add('copied');
+              setTimeout(() => {
+                label.textContent = 'Copy';
+                btn.classList.remove('copied');
+              }, 1600);
+            }
+          } catch {}
+        });
+      });
+
+      // Card spotlight
+      document.querySelectorAll<HTMLElement>('.card, .step').forEach((card) => {
+        card.addEventListener('pointermove', (ev) => {
+          const r = card.getBoundingClientRect();
+          card.style.setProperty('--mx', `${ev.clientX - r.left}px`);
+          card.style.setProperty('--my', `${ev.clientY - r.top}px`);
+        });
+      });
+
+      // Topology: simulate lazy spawn + idle prune
+      const children = Array.from(document.querySelectorAll<SVGGElement>('.child'));
+      const ram = document.getElementById('ram');
+      const active = new Set<number>([1, 4]);
+      const BASE = 12;
+      const PER = 64;
+      let shown = 0;
+      const render = () => {
+        children.forEach((c, i) => c.classList.toggle('on', active.has(i)));
+        const target = BASE + active.size * PER;
+        const from = shown;
+        const t0 = performance.now();
+        const step = (t: number) => {
+          const p = Math.max(0, Math.min(1, (t - t0) / 600));
+          shown = Math.round(from + (target - from) * p);
+          if (ram) ram.textContent = String(shown);
+          if (p < 1) requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      };
+      render();
+      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reduce && children.length) {
+        setInterval(() => {
+          if (active.size > 1 && Math.random() < 0.5) {
+            const arr = [...active];
+            active.delete(arr[Math.floor(Math.random() * arr.length)]);
+          }
+          if (active.size < 3) {
+            let n;
+            do n = Math.floor(Math.random() * children.length);
+            while (active.has(n));
+            active.add(n);
+          }
+          render();
+        }, 2200);
+      }
+    </script>
+
+    <style is:global>
+      :root {
+        --bg: #09090b;
+        --fg: #f4f4f5;
+        --muted: #a1a1aa;
+        --dim: #71717a;
+        --line: rgba(255, 255, 255, 0.08);
+        --line-2: rgba(255, 255, 255, 0.16);
+        --glass: rgba(24, 24, 27, 0.5);
+        --accent: #f4f4f5;
+        --amber: #f59e0b;
+        --emerald: #10b981;
+        --rose: #f43f5e;
+        --serif: 'Instrument Serif', ui-serif, Georgia, serif;
+        --sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
+        --mono: 'JetBrains Mono', ui-monospace, monospace;
+        --grad: linear-gradient(100deg, #ffffff 0%, #e4e4e7 40%, #a1a1aa 100%);
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html { scroll-behavior: smooth; }
+      body {
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--sans);
+        font-size: 16px;
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+        overflow-x: hidden;
+      }
+      a { color: inherit; text-decoration: none; }
+      em { font-family: var(--serif); font-style: italic; font-weight: 400; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; padding-right: 0.06em; }
+      ::selection { background: rgba(244, 244, 245, 0.2); }
+
+      /* Background */
+      .bg { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
+      .aurora { position: absolute; border-radius: 50%; filter: blur(140px); opacity: 0.25; animation: drift 22s ease-in-out infinite alternate; }
+      .a1 { width: 720px; height: 720px; background: #27272a; top: -320px; left: -180px; }
+      .a2 { width: 620px; height: 620px; background: #18181b; top: -200px; right: -220px; animation-delay: -7s; opacity: 0.3; }
+      .a3 { width: 520px; height: 520px; background: #3f3f46; top: 55%; left: 40%; animation-delay: -14s; opacity: 0.12; }
+      @keyframes drift { to { transform: translate3d(80px, 60px, 0) scale(1.15); } }
+      .grid {
+        position: absolute; inset: 0;
+        background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
+        background-size: 64px 64px;
+        mask-image: radial-gradient(ellipse 80% 55% at 50% 0%, #000 30%, transparent 75%);
+        opacity: 0.4;
+      }
+      .grain {
+        position: absolute; inset: -50%;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.5'/%3E%3C/svg%3E");
+        opacity: 0.04; mix-blend-mode: overlay;
+      }
+
+      /* Nav */
+      .nav {
+        position: sticky; top: 14px; z-index: 50;
+        margin: 14px auto 0; width: min(1180px, calc(100% - 28px));
+        display: flex; align-items: center; justify-content: space-between; gap: 20px;
+        padding: 10px 12px 10px 18px;
+        border: 1px solid var(--line); border-radius: 18px;
+        background: rgba(18, 18, 20, 0.75);
+        backdrop-filter: blur(18px) saturate(140%); -webkit-backdrop-filter: blur(18px) saturate(140%);
+      }
+      .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em; }
+      .logo { width: 26px; height: 26px; display: inline-grid; }
+      .logo svg { width: 100%; height: 100%; }
+      .links { display: flex; gap: 4px; }
+      .links a { padding: 7px 12px; border-radius: 10px; color: var(--muted); font-size: 14px; transition: color 0.2s, background 0.2s; }
+      .links a:hover { color: var(--fg); background: rgba(255, 255, 255, 0.05); }
+      .nav-cta { display: flex; align-items: center; gap: 8px; }
+      .icon-btn { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px; color: var(--muted); transition: 0.2s; }
+      .icon-btn:hover { color: var(--fg); background: rgba(255, 255, 255, 0.06); }
+      .icon-btn svg { width: 19px; height: 19px; }
+
+      /* Buttons */
+      .btn {
+        position: relative; display: inline-flex; align-items: center; gap: 8px;
+        padding: 12px 22px; border-radius: 12px; font-weight: 500; font-size: 15px;
+        color: #09090b; background: #f4f4f5;
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2) inset, 0 8px 30px -8px rgba(244, 244, 245, 0.3);
+        transition: transform 0.2s, box-shadow 0.3s;
+      }
+      .btn svg { width: 16px; height: 16px; transition: transform 0.2s; }
+      .btn:hover { transform: translateY(-1px); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.4) inset, 0 14px 40px -8px rgba(244, 244, 245, 0.4); }
+      .btn:hover svg { transform: translateX(3px); }
+      .btn-sm { padding: 8px 14px; font-size: 14px; border-radius: 10px; }
+      .btn-ghost { color: var(--fg); background: rgba(255, 255, 255, 0.04); box-shadow: 0 0 0 1px var(--line-2) inset; }
+      .btn-ghost:hover { background: rgba(255, 255, 255, 0.08); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.3) inset; }
+
+      /* Hero */
+      main { width: min(1180px, calc(100% - 40px)); margin: 0 auto; }
+      .hero { display: grid; grid-template-columns: 1.05fr 1fr; gap: 56px; align-items: center; padding: 96px 0 72px; }
+      .pill {
+        display: inline-flex; align-items: center; gap: 10px;
+        padding: 6px 14px 6px 10px; border-radius: 999px; font-size: 13px; color: #e4e4e7;
+        background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line-2);
+        transition: 0.2s;
+      }
+      .pill:hover { border-color: rgba(255, 255, 255, 0.3); }
+      .pill-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.15), 0 0 12px var(--emerald); animation: pulse 2s infinite; }
+      .pill-arrow { color: var(--muted); }
+      @keyframes pulse { 50% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0), 0 0 12px var(--emerald); } }
+      h1 {
+        margin: 26px 0 22px;
+        font-size: clamp(42px, 5.4vw, 70px); line-height: 1; letter-spacing: -0.045em; font-weight: 600;
+      }
+      h1 em { font-size: 1.08em; letter-spacing: -0.02em; }
+      h1 .muted { color: transparent; background: linear-gradient(180deg, #a1a1aa, #52525b); -webkit-background-clip: text; background-clip: text; }
+      .lede { font-size: 18px; color: var(--muted); max-width: 520px; }
+      .cta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 34px; }
+      .cta.center { justify-content: center; }
+      .install {
+        margin-top: 28px; display: inline-flex; align-items: center; gap: 12px;
+        padding: 11px 12px 11px 16px; border-radius: 12px; cursor: pointer;
+        font: 13px var(--mono); color: #e4e4e7;
+        background: rgba(0, 0, 0, 0.4); border: 1px solid var(--line);
+        transition: border-color 0.2s;
+      }
+      .install:hover { border-color: var(--line-2); }
+      .install .prompt { color: var(--amber); }
+      .copy-label { font-family: var(--sans); font-size: 12px; padding: 3px 9px; border-radius: 7px; background: rgba(255, 255, 255, 0.06); color: var(--muted); transition: 0.2s; }
+      .install.copied .copy-label { color: var(--emerald); background: rgba(16, 185, 129, 0.1); }
+
+      /* Viz */
+      .hero-viz { position: relative; }
+      .hero-viz::before { content: ''; position: absolute; inset: 10% 5%; background: radial-gradient(closest-side, rgba(161, 161, 170, 0.15), transparent); filter: blur(40px); z-index: -1; }
+      .viz-card {
+        border-radius: 22px; padding: 1px;
+        background: linear-gradient(160deg, rgba(255, 255, 255, 0.2), rgba(255, 255, 255, 0.04) 35%, rgba(255, 255, 255, 0.02) 65%, rgba(255, 255, 255, 0.12));
+        box-shadow: 0 40px 120px -30px rgba(0, 0, 0, 0.9);
+      }
+      .viz-card > * { background: rgba(15, 15, 18, 0.92); }
+      .viz-head { display: flex; align-items: center; gap: 14px; padding: 13px 18px; border-radius: 21px 21px 0 0; border-bottom: 1px solid var(--line); font: 12px var(--mono); color: var(--muted); }
+      .dots { display: inline-flex; gap: 6px; }
+      .dots i { width: 10px; height: 10px; border-radius: 50%; background: #27272a; }
+      .dots i:nth-child(1) { background: #52525b; } .dots i:nth-child(2) { background: #71717a; } .dots i:nth-child(3) { background: #a1a1aa; }
+      .viz-title { flex: 1; }
+      .viz-ram { color: var(--emerald); padding: 3px 9px; border-radius: 7px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.2); }
+      .viz { display: block; width: 100%; height: auto; padding: 8px 6px; }
+      .viz-legend { display: flex; gap: 22px; padding: 12px 18px; border-top: 1px solid var(--line); border-radius: 0 0 21px 21px; font-size: 12px; color: var(--muted); }
+      .viz-legend span { display: inline-flex; align-items: center; gap: 8px; }
+      .viz-legend i { width: 8px; height: 8px; border-radius: 50%; }
+      .lg-on { background: var(--emerald); box-shadow: 0 0 10px var(--emerald); }
+      .lg-off { background: #3f3f46; }
+
+      .wire { fill: none; stroke: rgba(255, 255, 255, 0.08); stroke-width: 1.4; transition: stroke 0.5s, stroke-width 0.5s; }
+      .wire-main { stroke: url(#wire); stroke-width: 2; stroke-dasharray: 4 6; animation: dash 1s linear infinite; }
+      @keyframes dash { to { stroke-dashoffset: -10; } }
+      .packet { fill: #f4f4f5; }
+      .child-packet { opacity: 0; transition: opacity 0.4s; fill: #e4e4e7; }
+      .child.on .child-packet { opacity: 1; }
+      .child.on .wire { stroke: url(#wire); stroke-width: 1.8; }
+      .node-client { fill: rgba(255, 255, 255, 0.03); stroke: rgba(255, 255, 255, 0.15); }
+      .node-gate { fill: #18181b; stroke: rgba(244, 244, 245, 0.5); stroke-width: 1.5; }
+      .node-child { fill: rgba(255, 255, 255, 0.02); stroke: rgba(255, 255, 255, 0.08); transition: 0.5s; }
+      .child.on .node-child { fill: rgba(255, 255, 255, 0.06); stroke: rgba(244, 244, 245, 0.4); }
+      .status { fill: #3f3f46; transition: 0.5s; }
+      .child.on .status { fill: var(--emerald); filter: drop-shadow(0 0 5px var(--emerald)); }
+      .t-label { fill: var(--fg); font: 600 14px var(--sans); }
+      .t-sub { fill: var(--muted); font: 11px var(--mono); }
+      .t-child { fill: #71717a; font: 12px var(--mono); transition: fill 0.5s; }
+      .child.on .t-child { fill: var(--fg); }
+      .t-tag { fill: #52525b; font: 10px var(--mono); }
+      .ring { fill: none; stroke: rgba(255, 255, 255, 0.15); stroke-dasharray: 2 6; transform-origin: 400px 210px; }
+      .ring-1 { animation: spin 30s linear infinite; }
+      .ring-2 { stroke: rgba(255, 255, 255, 0.08); animation: spin 18s linear infinite reverse; }
+      .core-glow { animation: breathe 4s ease-in-out infinite; transform-origin: 400px 210px; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      @keyframes breathe { 50% { opacity: 0.5; transform: scale(0.92); } }
+
+      /* Stats */
+      .stats {
+        display: grid; grid-template-columns: repeat(4, 1fr);
+        border: 1px solid var(--line); border-radius: 20px; overflow: hidden;
+        background: var(--glass); backdrop-filter: blur(10px);
+      }
+      .stat { padding: 30px 28px; border-right: 1px solid var(--line); }
+      .stat:last-child { border-right: 0; }
+      .stat-v { font-size: 44px; font-weight: 600; letter-spacing: -0.04em; line-height: 1; background: linear-gradient(180deg, #ffffff, #a1a1aa); -webkit-background-clip: text; background-clip: text; color: transparent; }
+      .stat-l { margin-top: 10px; font-size: 14px; color: var(--muted); }
+
+      /* Sections */
+      .section { padding: 130px 0 0; }
+      .section-head { text-align: center; max-width: 720px; margin: 0 auto 56px; }
+      .eyebrow { display: inline-block; font: 500 12px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--amber); margin-bottom: 18px; }
+      h2 { font-size: clamp(34px, 4.4vw, 56px); line-height: 1.04; letter-spacing: -0.035em; font-weight: 600; }
+      h2 em { font-size: 1.06em; }
+      .body { color: var(--muted); font-size: 17px; margin-top: 20px; max-width: 540px; }
+      .body.center { margin-left: auto; margin-right: auto; text-align: center; }
+      .body strong { color: var(--fg); font-weight: 500; }
+      .split { display: grid; grid-template-columns: 1fr 1fr; gap: 64px; align-items: center; }
+
+      /* Compare */
+      .compare { padding: 30px; border-radius: 22px; border: 1px solid var(--line); background: var(--glass); }
+      .cmp-row + .cmp-row { margin-top: 30px; }
+      .cmp-head { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 12px; }
+      .cmp-num { font: 12px var(--mono); }
+      .bad { color: var(--rose); } .good { color: var(--emerald); }
+      .bar { height: 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.05); overflow: hidden; }
+      .fill { height: 100%; width: 0; border-radius: inherit; transition: width 1.6s cubic-bezier(0.2, 0.8, 0.2, 1) 0.3s; }
+      .in .fill { width: var(--w); }
+      .fill-bad { background: linear-gradient(90deg, #f43f5e, #fb7185); box-shadow: 0 0 20px rgba(244, 63, 94, 0.3); }
+      .fill-good { background: linear-gradient(90deg, #10b981, #34d399); box-shadow: 0 0 20px rgba(16, 185, 129, 0.3); }
+      .cells { display: grid; grid-template-columns: repeat(25, 1fr); gap: 5px; margin-top: 14px; }
+      .cell { aspect-ratio: 1; border-radius: 3px; background: rgba(255, 255, 255, 0.05); }
+      .on-bad { background: var(--rose); opacity: .4; }
+      .on-good { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+      .cmp-note { margin-top: 22px; font-size: 12px; color: var(--dim); }
+
+      /* Bento */
+      .bento { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+      .card, .step {
+        --mx: 50%; --my: 0%;
+        position: relative; overflow: hidden; padding: 30px; border-radius: 20px;
+        border: 1px solid var(--line); background: var(--glass);
+        transition: border-color 0.3s, transform 0.3s;
+      }
+      .card::before, .step::before {
+        content: ''; position: absolute; inset: 0; opacity: 0; transition: opacity 0.3s; pointer-events: none;
+        background: radial-gradient(420px circle at var(--mx) var(--my), rgba(255, 255, 255, 0.08), transparent 45%);
+      }
+      .card:hover, .step:hover { border-color: var(--line-2); }
+      .card:hover::before, .step:hover::before { opacity: 1; }
+      .card.wide { grid-column: span 2; }
+      .card-icon {
+        width: 44px; height: 44px; display: grid; place-items: center; border-radius: 12px; margin-bottom: 22px;
+        color: #f4f4f5; background: rgba(255, 255, 255, 0.05);
+        border: 1px solid var(--line-2);
+      }
+      .card-icon svg { width: 22px; height: 22px; }
+      .card h3, .step h3 { font-size: 19px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 8px; }
+      .card p, .step p { color: var(--muted); font-size: 15px; max-width: 460px; }
+
+      /* Steps */
+      .steps { list-style: none; display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; counter-reset: s; }
+      .step-k { display: block; font-family: var(--serif); font-style: italic; font-size: 54px; line-height: 1; margin-bottom: 18px; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+      .step code { display: block; margin-top: 22px; padding: 10px 12px; border-radius: 10px; font: 12px var(--mono); color: #e4e4e7; background: rgba(0, 0, 0, 0.4); border: 1px solid var(--line); }
+
+      /* Config */
+      code.inline { font: 0.9em var(--mono); padding: 2px 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.06); color: #f4f4f5; }
+      .checks { list-style: none; margin: 26px 0 32px; display: grid; gap: 10px; }
+      .checks li { display: flex; align-items: center; gap: 12px; color: #e4e4e7; font-size: 15px; }
+      .checks li::before { content: ''; width: 18px; height: 18px; border-radius: 6px; flex: none; background: rgba(16, 185, 129, 0.12) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2310b981' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/11px no-repeat; border: 1px solid rgba(16, 185, 129, 0.3); }
+      .term { border-radius: 20px; overflow: hidden; border: 1px solid var(--line-2); background: rgba(12, 12, 14, 0.95); box-shadow: 0 40px 100px -30px rgba(0, 0, 0, 0.8); }
+      .term-head { display: flex; align-items: center; gap: 14px; padding: 13px 18px; border-bottom: 1px solid var(--line); }
+      .term-file { font: 12px var(--mono); color: var(--muted); }
+      .term pre { padding: 22px 24px; overflow-x: auto; font: 13px/1.75 var(--mono); color: #e4e4e7; }
+      .term .k { color: #f4f4f5; font-weight: 500; } .term .s { color: #a1a1aa; } .term .n { color: #f59e0b; } .term .c { color: #52525b; font-style: italic; }
+
+      /* Final */
+      .final { position: relative; margin: 150px 0 40px; padding: 100px 30px; text-align: center; border-radius: 32px; border: 1px solid var(--line); overflow: hidden; background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), rgba(255, 255, 255, 0.005)); }
+      .final-glow { position: absolute; left: 50%; bottom: -60%; width: 900px; height: 600px; transform: translateX(-50%); background: radial-gradient(closest-side, rgba(255, 255, 255, 0.08), transparent); filter: blur(40px); z-index: -1; }
+      .final h2 { font-size: clamp(36px, 5vw, 64px); }
+
+      /* Footer */
+      .foot { width: min(1180px, calc(100% - 40px)); margin: 0 auto; padding: 36px 0 48px; display: flex; align-items: center; justify-content: space-between; gap: 24px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; flex-wrap: wrap; }
+      .foot nav { display: flex; gap: 22px; flex-wrap: wrap; }
+      .foot nav a:hover { color: var(--fg); }
+      .brand.small { color: var(--fg); }
+      .copy { color: var(--dim); }
+
+      /* Reveal */
+      .reveal { opacity: 0; transform: translateY(18px); filter: blur(6px); transition: opacity 0.9s cubic-bezier(0.2, 0.8, 0.2, 1), transform 0.9s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.9s; transition-delay: var(--d, 0ms); }
+      .reveal.in { opacity: 1; transform: none; filter: none; }
+
+      /* Responsive */
+      @media (max-width: 1000px) {
+        .hero, .split { grid-template-columns: 1fr; }
+        .hero { padding-top: 64px; gap: 48px; }
+        .links { display: none; }
+        .stats { grid-template-columns: repeat(2, 1fr); }
+        .stat:nth-child(2) { border-right: 0; }
+        .stat:nth-child(-n + 2) { border-bottom: 1px solid var(--line); }
+        .bento, .steps { grid-template-columns: 1fr 1fr; }
+      }
+      @media (max-width: 640px) {
+        .bento, .steps { grid-template-columns: 1fr; }
+        .card.wide { grid-column: auto; }
+        .stat-v { font-size: 34px; }
+        .install code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 52vw; }
+        .section { padding-top: 96px; }
+        .viz-title { display: none; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { animation: none !important; transition: none !important; }
+        .reveal { opacity: 1; transform: none; filter: none; }
+      }
+    </style>
+  </body>
+</html>

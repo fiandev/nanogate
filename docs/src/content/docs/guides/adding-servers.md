@@ -1,37 +1,69 @@
 ---
 title: Adding MCP servers
-description: Configure stdio and HTTP child servers.
+description: Configure local stdio and remote HTTP/SSE child MCP servers in nanogate.yaml.
 ---
 
-## stdio server
+All downstream servers are declared under `mcp_servers:` in `nanogate.yaml`. Each entry must have a unique `name` and a `protocol` of either `stdio` or `http`.
+
+## Adding a `stdio` server
+
+Use `protocol: stdio` for local CLI tools, Node.js (`npx`), Python (`python3`, `uvx`), or Docker-based MCP servers:
 
 ```yaml
-- name: heavy_python_ml_tool
-  protocol: stdio
-  command: python3
-  args: ["heavy_mcp.py"]
-  lazy_load: true
+mcp_servers:
+  - name: local_filesystem
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    namespace_prefix: "fs_"
+    lazy_load: true # default for stdio
+
+  - name: github
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"
+    namespace_prefix: "gh_"
 ```
 
-`command` is required.
+### Key `stdio` details
 
-## HTTP/SSE server
+- **`command`** is required; **`args`** is optional.
+- **`env`**: Pass per-server environment variables explicitly. Because NanoGate filters the inherited parent environment through a strict allowlist (for security), API keys and tokens **must** be listed under `env:` for the child process to see them. Empty values are omitted.
+- **`lazy_load`**: Defaults to `true` for `stdio`. Set `lazy_load: false` to keep a latency-critical child running permanently from startup.
+
+## Adding an `http` server
+
+Use `protocol: http` for remote or containerized MCP servers exposing Streamable HTTP / SSE:
 
 ```yaml
-- name: remote_database
-  protocol: http
-  url: "https://api.internal.company.com/mcp/sse"
-  auth_token: "${DB_MCP_TOKEN}"
-  headers:
-    X-Tenant: acme
-  cookies:
-    session: "${DB_SESSION}"
+mcp_servers:
+  - name: remote_database
+    protocol: http
+    url: "https://api.internal.company.com/mcp"
+    auth_token: "${DB_MCP_TOKEN}"
+    headers:
+      X-Tenant: "acme"
+      X-API-Key: "${DB_API_KEY}"
+    cookies:
+      session: "${DB_SESSION_COOKIE}"
+    namespace_prefix: "db_"
 ```
 
-`url` is required. `headers` and `cookies` are optional; their names must not be empty.
+### Key `http` details
 
-## Rules
+- **`url`** is required.
+- **`auth_token`**: Optional. When set, NanoGate sends `Authorization: Bearer <token>` on every request (overriding any `Authorization` key in `headers`).
+- **`headers`**: Optional map of custom HTTP headers. Header names must not be empty. If you specify `Authorization` manually in `headers`, NanoGate validates that it is non-empty (so an unexpanded `${VAR}` fails fast with a clear error instead of sending `Bearer `).
+- **`cookies`**: Optional map of cookies attached to every request (sorted deterministically by cookie name). Cookie names must not be empty.
+- **`Mcp-Session-Id`**: NanoGate automatically captures `Mcp-Session-Id` from server responses and sends it on subsequent requests to that child.
+- **`lazy_load`**: Defaults to `false` for `http` servers.
 
-- `name` is required and must be unique.
-- `protocol` must be `stdio` or `http`.
-- Use `${ENV}` for secrets.
+## Validation Rules
+
+NanoGate validates `mcp_servers` at startup and exits with a descriptive error if:
+- `name` is missing or duplicated across servers
+- `protocol` is not `stdio` or `http`
+- A `stdio` server is missing `command`, or has an empty/whitespace key in `env`
+- An `http` server is missing `url`, or has an empty/whitespace key in `headers` or `cookies`

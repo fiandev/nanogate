@@ -1,30 +1,66 @@
 ---
 title: RAM optimization
-description: Lazy loading, idle pruning and capability caching.
+description: How lazy loading, idle pruning, and capability caching minimize memory usage.
 ---
 
-Every `stdio` MCP server is a separate process. NanoGate keeps them out of memory until needed.
+Every `stdio` MCP server runs as an independent OS process (often a Node.js or Python runtime consuming tens or hundreds of megabytes of RAM). When an LLM client connects to 50+ MCP servers directly, all 50+ processes sit resident in memory even if only 2 or 3 are used in a session.
 
-## Lazy loading
+NanoGate solves this with three complementary mechanisms: **capability caching**, **lazy loading**, and **idle pruning**.
 
-`stdio` servers are **lazy by default**. They are spawned on the first tool call. Set `lazy_load: false` to start one eagerly.
+## 1. Capability Caching
 
-## Idle timeout
+At startup, NanoGate probes each configured server once to collect its `tools/list`, `resources/list`, and `prompts/list` schemas and stores them in `registry.Registry`.
 
-If a child hasn't been used for `gateway.optimization.idle_timeout_seconds` (default `300`), it is stopped gracefully. The next call respawns it.
+When an LLM client later sends `tools/list`, `resources/list`, or `prompts/list`, NanoGate answers directly from its in-memory cache in microseconds—**without spawning or waking any child process**.
+
+## 2. Lazy Loading
+
+By default:
+- `stdio` servers have `lazy_load: true`
+- `http` servers have `lazy_load: false`
+
+For a lazy `stdio` server:
+1. After the brief startup probe caches its capabilities, NanoGate stops the child process immediately (`stopIfIdle`).
+2. The child remains in `StateStopped` (consuming **0 bytes** of child process RAM) until a client actually calls `tools/call`, `resources/read`, or `prompts/get` targeting one of its capabilities.
+3. If multiple concurrent requests hit the same stopped child simultaneously, NanoGate uses **singleflight deduplication** (`StateStarting` + `startDone` channel) so the child process is spawned only once.
+
+To keep a latency-critical `stdio` server always warm in memory, set `lazy_load: false`:
+
+```yaml
+mcp_servers:
+  - name: fast_local_tool
+    protocol: stdio
+    command: "my-fast-mcp"
+    lazy_load: false
+```
+
+## 3. Idle Pruning (`optimize.Reaper`)
+
+NanoGate runs a background `Reaper` (`internal/optimize`) that periodically checks all configured servers and stops idle lazy-loaded children.
+
+- **Configuration**: `gateway.optimization.idle_timeout_seconds` (defaults to `300` seconds if unset or `<= 0`).
+- **Check interval**: Automatically set to `idle_timeout / 2`, clamped between `10ms` and `30s`.
+- **Eligibility**: A child is stopped only when **all** of the following are true:
+  - `State == StateRunning`
+  - `LazyLoad == true`
+  - `ActiveCalls == 0` (in-flight calls are never interrupted)
+  - `now - LastUsed >= idle_timeout`
+
+Once stopped, the child returns to `StateStopped` and will be respawned transparently on the next request.
 
 ```yaml
 gateway:
   optimization:
-    idle_timeout_seconds: 120
+    idle_timeout_seconds: 120 # stop lazy children after 2 minutes of inactivity
 ```
 
-## Capability caching
+## Memory Savings Accounting
 
-`ListTools`, `ListResources` and `ListPrompts` are served from a cache built from each child's capabilities, so listing never wakes a stopped child.
+`internal/optimize` tracks the number of stopped/idle children and estimates RAM saved using a conservative baseline of **64 MiB (`64 * 1024 * 1024` bytes) per stopped child**. On shutdown, NanoGate logs `active_children` and `ram_saved_bytes` along with total request and error counts.
 
-## Targets
+## Performance Targets
 
-- >70% lower idle RAM with 50+ `stdio` servers versus direct client connections
-- Routing overhead < 10 ms (P95 < 15 ms)
-- 100+ registered children and 50+ concurrent calls
+Per the NanoGate design requirements:
+- **Memory reduction**: >70% lower baseline idle RAM when managing 50+ `stdio` MCPs compared to direct client connections
+- **Routing overhead**: `< 10ms` per request (`P95 < 15ms`)
+- **Scale**: 100+ registered child MCPs and 50+ concurrent tool calls

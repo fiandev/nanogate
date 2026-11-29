@@ -1,14 +1,35 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import pagePlugin from "@pelagornis/page";
+import { name, version, author } from "./package.json" with { type: "json" };
 
 export default defineConfig({
   integrations: [
     starlight({
-      title: 'NanoGate',
+      title: name,
       description: 'A lightweight MCP Gateway that multiplexes many MCP servers behind one endpoint.',
+      head: [
+        {
+          tag: 'script',
+          attrs: { type: 'module', src: '/mermaid.js' },
+        },
+      ],
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/fiandev/nanogate' },
+      ],
+      plugins: [
+        pagePlugin({
+          siteTitle: name,
+          navigation: [
+            { href: "/getting-started/", label: "Getting started" },
+            { href: "/concepts/architecture/", label: "Concepts" },
+            { href: "/guides/stdio-mode/", label: "Guides" },
+            { href: "/reference/configuration/", label: "Reference" },
+            { href: "/roadmap/", label: "Roadmap" },
+          ],
+          footerText: `© ${new Date().getFullYear()} ${name} v${version} ~ ${author}`
+        }),
       ],
       sidebar: [
         {

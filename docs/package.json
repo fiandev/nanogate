@@ -1,8 +1,11 @@
 {
-  "name": "nanogate-docs",
+  "name": "nanogate",
   "type": "module",
   "version": "0.0.1",
-  "private": true,
+  "private": false,
+  "repository": "https://github.com/fiandev/nanogate",
+  "homepage": "https://nanogate.fiandev.com",
+  "author": "fiandev",
   "scripts": {
     "dev": "astro dev",
     "start": "astro dev",
@@ -11,8 +14,13 @@
     "astro": "astro"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.34.0",
+    "@astrojs/starlight": "~0.37.7",
+    "@pelagornis/page": "1.2.5",
     "astro": "^5.6.1",
+    "astro-mermaid": "^2.2.1",
+    "mermaid": "^12.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "sharp": "^0.34.2"
   }
 }
