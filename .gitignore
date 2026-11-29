@@ -6,7 +6,12 @@
 .claude
 
 # build files
-bin
+/bin
+/dist
+
+# prebuilt binary downloaded by npm/install.js (the JS shim stays tracked)
+npm/bin/nanogate
+npm/bin/nanogate.exe
 
 # dev config for test
 nanogate.yaml
