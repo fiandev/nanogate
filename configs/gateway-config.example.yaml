@@ -1,0 +1,24 @@
+gateway:
+  northbound_protocol: stdio # stdio | http
+  # listen: ":8080"          # http only
+  # auth_token: "${GATEWAY_TOKEN}"
+  optimization:
+    idle_timeout_seconds: 300
+
+mcp_servers:
+  - name: local_filesystem
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    namespace_prefix: "fs_"
+
+  - name: remote_database
+    protocol: http
+    url: "https://api.internal.company.com/mcp/sse"
+    auth_token: "${DB_MCP_TOKEN}"
+
+  - name: heavy_python_ml_tool
+    protocol: stdio
+    command: "python3"
+    args: ["heavy_mcp.py"]
+    lazy_load: true
