@@ -1,0 +1,238 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeTempConfig(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "gateway-config.yaml")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	return p
+}
+
+func TestLoad_ValidAndDefaults(t *testing.T) {
+	tests := []struct {
+		name  string
+		yaml  string
+		env   map[string]string
+		check func(t *testing.T, cfg *Config)
+	}{
+		{
+			name: "stdio defaults",
+			yaml: `
+mcp_servers:
+  - name: fs
+    protocol: stdio
+    command: npx
+    args: ["-y", "server-fs"]
+`,
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Gateway.NorthboundProtocol != "stdio" {
+					t.Fatalf("NorthboundProtocol = %q, want stdio", cfg.Gateway.NorthboundProtocol)
+				}
+				if cfg.Gateway.Listen != "" {
+					t.Fatalf("Listen = %q, want empty for stdio", cfg.Gateway.Listen)
+				}
+				if cfg.Gateway.Optimization.IdleTimeoutSeconds != 300 {
+					t.Fatalf("IdleTimeoutSeconds = %d, want 300", cfg.Gateway.Optimization.IdleTimeoutSeconds)
+				}
+				if len(cfg.MCPServers) != 1 {
+					t.Fatalf("len(MCPServers) = %d, want 1", len(cfg.MCPServers))
+				}
+				srv := cfg.MCPServers[0]
+				if srv.LazyLoad == nil || !*srv.LazyLoad {
+					t.Fatalf("LazyLoad = %v, want true", srv.LazyLoad)
+				}
+				if !srv.IsLazyLoad() {
+					t.Fatal("IsLazyLoad() = false, want true")
+				}
+			},
+		},
+		{
+			name: "http defaults and env expansion",
+			env: map[string]string{
+				"NG_GW_TOKEN": "gw-secret-123",
+				"NG_DB_TOKEN": "db-secret-456",
+				"NG_DB_URL":   "https://db.internal/mcp",
+			},
+			yaml: `
+gateway:
+  northbound_protocol: http
+  auth_token: "${NG_GW_TOKEN}"
+  optimization:
+    idle_timeout_seconds: -5
+mcp_servers:
+  - name: remote_db
+    protocol: http
+    url: "${NG_DB_URL}"
+    auth_token: "${NG_DB_TOKEN}"
+    namespace_prefix: "db_"
+`,
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Gateway.NorthboundProtocol != "http" {
+					t.Fatalf("NorthboundProtocol = %q, want http", cfg.Gateway.NorthboundProtocol)
+				}
+				if cfg.Gateway.Listen != ":8080" {
+					t.Fatalf("Listen = %q, want :8080", cfg.Gateway.Listen)
+				}
+				if cfg.Gateway.AuthToken != "gw-secret-123" {
+					t.Fatalf("Gateway.AuthToken = %q, want gw-secret-123", cfg.Gateway.AuthToken)
+				}
+				if cfg.Gateway.Optimization.IdleTimeoutSeconds != 300 {
+					t.Fatalf("IdleTimeoutSeconds = %d, want 300", cfg.Gateway.Optimization.IdleTimeoutSeconds)
+				}
+				srv := cfg.MCPServers[0]
+				if srv.URL != "https://db.internal/mcp" {
+					t.Fatalf("URL = %q, want https://db.internal/mcp", srv.URL)
+				}
+				if srv.AuthToken != "db-secret-456" {
+					t.Fatalf("srv.AuthToken = %q, want db-secret-456", srv.AuthToken)
+				}
+				if srv.IsLazyLoad() {
+					t.Fatal("http server IsLazyLoad() = true, want false")
+				}
+			},
+		},
+		{
+			name: "explicit values preserved",
+			yaml: `
+gateway:
+  northbound_protocol: http
+  listen: "127.0.0.1:9090"
+  optimization:
+    idle_timeout_seconds: 60
+mcp_servers:
+  - name: eager_stdio
+    protocol: stdio
+    command: python3
+    lazy_load: false
+`,
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Gateway.Listen != "127.0.0.1:9090" {
+					t.Fatalf("Listen = %q, want 127.0.0.1:9090", cfg.Gateway.Listen)
+				}
+				if cfg.Gateway.Optimization.IdleTimeoutSeconds != 60 {
+					t.Fatalf("IdleTimeoutSeconds = %d, want 60", cfg.Gateway.Optimization.IdleTimeoutSeconds)
+				}
+				srv := cfg.MCPServers[0]
+				if srv.LazyLoad == nil || *srv.LazyLoad {
+					t.Fatalf("LazyLoad = %v, want false", srv.LazyLoad)
+				}
+				if srv.IsLazyLoad() {
+					t.Fatal("IsLazyLoad() = true, want false")
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			p := writeTempConfig(t, tc.yaml)
+			cfg, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load() unexpected error: %v", err)
+			}
+			tc.check(t, cfg)
+		})
+	}
+}
+
+func TestLoad_Errors(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "invalid northbound protocol",
+			yaml: `
+gateway:
+  northbound_protocol: grpc
+`,
+			wantErr: "invalid northbound_protocol",
+		},
+		{
+			name: "missing server name",
+			yaml: `
+mcp_servers:
+  - protocol: stdio
+    command: echo
+`,
+			wantErr: "server name missing or duplicated",
+		},
+		{
+			name: "duplicate server name",
+			yaml: `
+mcp_servers:
+  - name: dup
+    protocol: stdio
+    command: echo
+  - name: dup
+    protocol: http
+    url: https://example.com/mcp
+`,
+			wantErr: "server name missing or duplicated",
+		},
+		{
+			name: "invalid server protocol",
+			yaml: `
+mcp_servers:
+  - name: bad
+    protocol: ws
+`,
+			wantErr: "invalid protocol",
+		},
+		{
+			name: "stdio missing command",
+			yaml: `
+mcp_servers:
+  - name: no_cmd
+    protocol: stdio
+`,
+			wantErr: "command required",
+		},
+		{
+			name: "http missing url",
+			yaml: `
+mcp_servers:
+  - name: no_url
+    protocol: http
+`,
+			wantErr: "url required",
+		},
+		{
+			name:    "invalid yaml",
+			yaml:    ":\n  - [unclosed",
+			wantErr: "parse config",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeTempConfig(t, tc.yaml)
+			_, err := Load(p)
+			if err == nil {
+				t.Fatalf("Load() succeeded, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load() error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		_, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml"))
+		if err == nil {
+			t.Fatal("Load() succeeded on missing file, want error")
+		}
+	})
+}

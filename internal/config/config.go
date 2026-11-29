@@ -1,4 +1,5 @@
-// Package config loads and validates gateway-config.yaml (PRD §6).
+// Package config loads and validates nanogate.yaml
+
 package config
 
 import (
@@ -35,17 +36,29 @@ type Server struct {
 	LazyLoad        *bool    `yaml:"lazy_load"` // default true for stdio
 }
 
+// IsLazyLoad returns whether the server should be lazily spawned.
+// Defaults to true for stdio servers and false for http servers when unset.
+func (s Server) IsLazyLoad() bool {
+	if s.LazyLoad != nil {
+		return *s.LazyLoad
+	}
+	return s.Protocol == "stdio"
+}
+
 // Load reads the file, expands ${ENV} vars, and validates.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
 	var cfg Config
 	if err := yaml.Unmarshal([]byte(os.ExpandEnv(string(raw))), &cfg); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return &cfg, cfg.Validate()
+	return &cfg, nil
 }
 
 func (c *Config) Validate() error {
@@ -54,8 +67,15 @@ func (c *Config) Validate() error {
 	} else if p != "stdio" && p != "http" {
 		return fmt.Errorf("invalid northbound_protocol %q", p)
 	}
+	if c.Gateway.NorthboundProtocol == "http" && c.Gateway.Listen == "" {
+		c.Gateway.Listen = ":8080"
+	}
+	if c.Gateway.Optimization.IdleTimeoutSeconds <= 0 {
+		c.Gateway.Optimization.IdleTimeoutSeconds = 300
+	}
 	seen := map[string]bool{}
-	for _, s := range c.MCPServers {
+	for i := range c.MCPServers {
+		s := &c.MCPServers[i]
 		if s.Name == "" || seen[s.Name] {
 			return fmt.Errorf("server name missing or duplicated: %q", s.Name)
 		}
@@ -64,6 +84,10 @@ func (c *Config) Validate() error {
 		case "stdio":
 			if s.Command == "" {
 				return fmt.Errorf("server %s: command required", s.Name)
+			}
+			if s.LazyLoad == nil {
+				t := true
+				s.LazyLoad = &t
 			}
 		case "http":
 			if s.URL == "" {

@@ -1,0 +1,13 @@
+gateway:
+  northbound_protocol: stdio # stdio | http
+  # listen: ":8080"          # http only
+  # auth_token: "${GATEWAY_TOKEN}"
+  optimization:
+    idle_timeout_seconds: 300
+
+mcp_servers:
+- name: local_filesystem
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    namespace_prefix: "fs_"

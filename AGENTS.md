@@ -9,7 +9,7 @@ NanoGate is an MCP Gateway in Go: it multiplexes many downstream MCP servers (st
 ## Layout
 ```
 cmd/nanogate/            entrypoint (flags, signals, wiring only)
-internal/config/         gateway-config.yaml load/validate, ${ENV} expansion
+internal/config/         nanogate.yaml load/validate, ${ENV} expansion
 internal/gateway/        top-level wiring and lifecycle
 internal/registry/       merge + cache tools/resources/prompts, namespacing
 internal/router/         call dispatch, namespace stripping, streaming
@@ -19,7 +19,7 @@ internal/transport/southbound/  clients to child stdio and HTTP/SSE servers
 internal/optimize/       idle-timeout pruning, memory-savings accounting
 internal/auth/           Bearer/API-key middleware
 internal/observability/  logging, latency and memory metrics
-configs/                 example configs (real gateway-config.yaml is gitignored)
+configs/                 example configs (real nanogate.yaml is gitignored)
 test/                    integration tests and fake MCP servers
 docs/  scripts/          documentation and helper scripts
 ```

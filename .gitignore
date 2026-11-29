@@ -1,5 +1,12 @@
 .opencode
 .docsbin/
-gateway-config.yaml
 *.test
 .docs
+.agents
+.claude
+
+# build files
+bin
+
+# dev config for test
+nanogate.yaml

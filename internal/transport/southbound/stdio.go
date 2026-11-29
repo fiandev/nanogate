@@ -1,0 +1,424 @@
+package southbound
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/fiandev/nanogate/internal/config"
+	"github.com/fiandev/nanogate/internal/mcp"
+)
+
+// ErrClientClosed is returned when a call is attempted or pending on a closed client.
+var ErrClientClosed = errors.New("southbound client closed")
+
+// StdioClient communicates with a child MCP server over stdin/stdout NDJSON.
+type StdioClient struct {
+	cfg    config.Server
+	logger *slog.Logger
+	env    []string
+
+	mu         sync.Mutex
+	started    bool
+	closed     bool
+	closeErr   error
+	pending    map[string]chan mcp.Response
+	stdin      io.WriteCloser
+	cmd        *exec.Cmd
+	procCancel context.CancelFunc
+
+	writeMu sync.Mutex
+	wg      sync.WaitGroup
+	nextID  atomic.Int64
+}
+
+// NewStdioClient constructs a StdioClient for cfg.
+func NewStdioClient(cfg config.Server, logger *slog.Logger, extraEnv ...string) *StdioClient {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &StdioClient{
+		cfg:     cfg,
+		logger:  logger,
+		env:     extraEnv,
+		pending: make(map[string]chan mcp.Response),
+	}
+}
+
+// Start spawns the child process, starts stdout/stderr readers, and performs the MCP handshake.
+func (c *StdioClient) Start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClientClosed
+	}
+	if c.started {
+		c.mu.Unlock()
+		return nil
+	}
+
+	procCtx, procCancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(procCtx, c.cfg.Command, c.cfg.Args...)
+	cmd.Env = mergeEnv(baseEnv(), c.env)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		c.mu.Unlock()
+		procCancel()
+		return fmt.Errorf("stdio %s stdin pipe: %w", c.cfg.Name, err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		c.mu.Unlock()
+		procCancel()
+		return fmt.Errorf("stdio %s stdout pipe: %w", c.cfg.Name, err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		c.mu.Unlock()
+		procCancel()
+		return fmt.Errorf("stdio %s stderr pipe: %w", c.cfg.Name, err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		c.mu.Unlock()
+		procCancel()
+		return fmt.Errorf("stdio %s start: %w", c.cfg.Name, err)
+	}
+
+	c.started = true
+	c.cmd = cmd
+	c.stdin = stdin
+	c.procCancel = procCancel
+	c.mu.Unlock()
+
+	c.wg.Add(2)
+	go c.readStdout(stdout)
+	go c.readStderr(stderr)
+
+	if err := c.Handshake(ctx); err != nil {
+		_ = c.Close()
+		return err
+	}
+	return nil
+}
+
+// Handshake performs the MCP initialize request and notifications/initialized notification.
+func (c *StdioClient) Handshake(ctx context.Context) error {
+	params, err := defaultInitializeParams()
+	if err != nil {
+		return err
+	}
+	req := mcp.Request{
+		JSONRPC: mcp.JSONRPCVersion,
+		ID:      json.RawMessage(strconv.AppendInt(nil, c.nextID.Add(1), 10)),
+		Method:  "initialize",
+		Params:  params,
+	}
+	resp, err := c.Call(ctx, req)
+	if err != nil {
+		return fmt.Errorf("stdio %s initialize: %w", c.cfg.Name, err)
+	}
+	if resp.Error != nil {
+		return fmt.Errorf("stdio %s initialize: %w", c.cfg.Name, resp.Error)
+	}
+
+	note := mcp.Notification{
+		JSONRPC: mcp.JSONRPCVersion,
+		Method:  "notifications/initialized",
+	}
+	if err := c.Notify(ctx, note); err != nil {
+		return fmt.Errorf("stdio %s initialized notify: %w", c.cfg.Name, err)
+	}
+	return nil
+}
+
+// Call sends a JSON-RPC request and waits for the correlated response.
+func (c *StdioClient) Call(ctx context.Context, req mcp.Request) (mcp.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return mcp.Response{}, err
+	}
+
+	if req.JSONRPC == "" {
+		req.JSONRPC = mcp.JSONRPCVersion
+	}
+	if len(bytes.TrimSpace(req.ID)) == 0 {
+		req.ID = json.RawMessage(strconv.AppendInt(nil, c.nextID.Add(1), 10))
+	}
+	idKey := normalizeID(req.ID)
+	ch := make(chan mcp.Response, 1)
+
+	c.mu.Lock()
+	if c.closed {
+		err := c.closedErrLocked()
+		c.mu.Unlock()
+		return mcp.Response{}, err
+	}
+	if !c.started {
+		c.mu.Unlock()
+		return mcp.Response{}, fmt.Errorf("stdio %s: client not started", c.cfg.Name)
+	}
+	if _, exists := c.pending[idKey]; exists {
+		c.mu.Unlock()
+		return mcp.Response{}, fmt.Errorf("stdio %s: duplicate request id %s", c.cfg.Name, idKey)
+	}
+	c.pending[idKey] = ch
+	stdin := c.stdin
+	c.mu.Unlock()
+
+	if err := c.writeLine(stdin, req); err != nil {
+		c.mu.Lock()
+		delete(c.pending, idKey)
+		c.mu.Unlock()
+		return mcp.Response{}, fmt.Errorf("stdio %s write request: %w", c.cfg.Name, err)
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			c.mu.Lock()
+			err := c.closedErrLocked()
+			c.mu.Unlock()
+			return mcp.Response{}, err
+		}
+		return resp, nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, idKey)
+		c.mu.Unlock()
+		return mcp.Response{}, ctx.Err()
+	}
+}
+
+// CallStream sends a JSON-RPC request and emits the response result.
+func (c *StdioClient) CallStream(ctx context.Context, req mcp.Request, emit func(json.RawMessage) error) error {
+	resp, err := c.Call(ctx, req)
+	if err != nil {
+		return err
+	}
+	if resp.Error != nil {
+		return resp.Error
+	}
+	if emit != nil && len(resp.Result) > 0 {
+		return emit(resp.Result)
+	}
+	return nil
+}
+
+// Notify sends a JSON-RPC notification without expecting a response.
+func (c *StdioClient) Notify(ctx context.Context, note mcp.Notification) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if note.JSONRPC == "" {
+		note.JSONRPC = mcp.JSONRPCVersion
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		err := c.closedErrLocked()
+		c.mu.Unlock()
+		return err
+	}
+	if !c.started {
+		c.mu.Unlock()
+		return fmt.Errorf("stdio %s: client not started", c.cfg.Name)
+	}
+	stdin := c.stdin
+	c.mu.Unlock()
+
+	if err := c.writeLine(stdin, note); err != nil {
+		return fmt.Errorf("stdio %s write notification: %w", c.cfg.Name, err)
+	}
+	return nil
+}
+
+// Close terminates the child process, fails any pending requests, and waits for reader goroutines.
+func (c *StdioClient) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	if c.closeErr == nil {
+		c.closeErr = ErrClientClosed
+	}
+	stdin := c.stdin
+	cancel := c.procCancel
+	cmd := c.cmd
+	c.failPendingLocked()
+	c.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	c.wg.Wait()
+	if cmd != nil {
+		_ = cmd.Wait()
+	}
+	return nil
+}
+
+func (c *StdioClient) writeLine(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_, err = w.Write(b)
+	return err
+}
+
+func (c *StdioClient) readStdout(r io.Reader) {
+	defer c.wg.Done()
+	br := bufio.NewReader(r)
+
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			c.handleStdoutLine(trimmed)
+		}
+		if err != nil {
+			c.mu.Lock()
+			if !c.closed {
+				c.closed = true
+				if errors.Is(err, io.EOF) {
+					c.closeErr = fmt.Errorf("stdio %s stdout closed: %w", c.cfg.Name, io.EOF)
+				} else {
+					c.closeErr = fmt.Errorf("stdio %s stdout read: %w", c.cfg.Name, err)
+				}
+				c.failPendingLocked()
+			}
+			c.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (c *StdioClient) handleStdoutLine(line []byte) {
+	var resp mcp.Response
+	if err := json.Unmarshal(line, &resp); err != nil {
+		c.logger.Warn("invalid json from child stdout", "server", c.cfg.Name, "error", err)
+		return
+	}
+
+	idKey := normalizeID(resp.ID)
+	if idKey == "" || idKey == "null" {
+		// Server-initiated notification or unmatched null-ID message.
+		c.logger.Debug("unsolicited message from child", "server", c.cfg.Name)
+		return
+	}
+
+	c.mu.Lock()
+	ch, ok := c.pending[idKey]
+	if ok {
+		delete(c.pending, idKey)
+	}
+	c.mu.Unlock()
+
+	if ok {
+		ch <- resp
+		close(ch)
+	} else {
+		c.logger.Debug("unmatched response id from child", "server", c.cfg.Name, "id", idKey)
+	}
+}
+
+func (c *StdioClient) readStderr(r io.Reader) {
+	defer c.wg.Done()
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadBytes('\n')
+		msg := strings.TrimRight(string(line), "\r\n")
+		if msg != "" {
+			c.logger.Warn("child stderr", "server", c.cfg.Name, "line", msg)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *StdioClient) failPendingLocked() {
+	for id, ch := range c.pending {
+		close(ch)
+		delete(c.pending, id)
+	}
+}
+
+func (c *StdioClient) closedErrLocked() error {
+	if c.closeErr != nil {
+		return c.closeErr
+	}
+	return ErrClientClosed
+}
+
+func normalizeID(id json.RawMessage) string {
+	return string(bytes.TrimSpace(id))
+}
+
+var allowedEnvKeys = []string{
+	"PATH",
+	"HOME",
+	"TMPDIR",
+	"USER",
+	"LANG",
+	"LC_ALL",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+}
+
+func baseEnv() []string {
+	var env []string
+	for _, k := range allowedEnvKeys {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+func mergeEnv(base, extra []string) []string {
+	idx := make(map[string]int, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	add := func(list []string) {
+		for _, kv := range list {
+			k, _, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			if pos, exists := idx[k]; exists {
+				out[pos] = kv
+				continue
+			}
+			idx[k] = len(out)
+			out = append(out, kv)
+		}
+	}
+	add(base)
+	add(extra)
+	return out
+}
