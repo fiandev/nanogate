@@ -512,3 +512,22 @@ func TestHTTPClient(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultInitializeParams(t *testing.T) {
+	raw, err := defaultInitializeParams()
+	if err != nil {
+		t.Fatalf("defaultInitializeParams: %v", err)
+	}
+
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("unmarshal params: %v", err)
+	}
+	caps, ok := obj["capabilities"]
+	if !ok {
+		t.Fatalf("params.capabilities missing in %s", raw)
+	}
+	if string(caps) != "{}" {
+		t.Fatalf("params.capabilities = %s, want {}", caps)
+	}
+}

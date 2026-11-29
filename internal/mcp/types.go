@@ -192,7 +192,7 @@ type ServerCapabilities struct {
 // InitializeParams is sent by the client in the initialize request.
 type InitializeParams struct {
 	ProtocolVersion string         `json:"protocolVersion"`
-	Capabilities    map[string]any `json:"capabilities,omitempty"`
+	Capabilities    map[string]any `json:"capabilities"`
 	ClientInfo      Implementation `json:"clientInfo"`
 }
 
