@@ -231,7 +231,7 @@ func TestStdioServerCtxCancel(t *testing.T) {
 	}
 }
 
-func TestHTTPServerAuthAndHealthz(t *testing.T) {
+func TestHTTPServerAuthAndhealth(t *testing.T) {
 	t.Parallel()
 
 	srv := NewHTTPServer(":0", "secret-token", handlerFunc(func(_ context.Context, req mcp.Request, _ func(json.RawMessage) error) (mcp.Response, error) {
@@ -251,9 +251,9 @@ func TestHTTPServerAuthAndHealthz(t *testing.T) {
 		wantStatus int
 	}{
 		{
-			name:       "healthz unauthenticated",
+			name:       "health unauthenticated",
 			method:     http.MethodGet,
-			path:       "/healthz",
+			path:       "/health",
 			wantStatus: http.StatusOK,
 		},
 		{

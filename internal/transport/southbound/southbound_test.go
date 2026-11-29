@@ -330,6 +330,9 @@ func TestStdioClient(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error on child crash, got nil")
 		}
+		if !strings.Contains(err.Error(), "helper-started") {
+			t.Fatalf("expected stderr context in crash error, got: %v", err)
+		}
 	})
 }
 
@@ -561,6 +564,57 @@ func TestHTTPClient(t *testing.T) {
 		}
 		if cookieMap["session"] != "sess-789" || cookieMap["pref"] != "dark" {
 			t.Fatalf("cookies = %v, want session=sess-789, pref=dark", cookieMap)
+		}
+	})
+
+	t.Run("empty authorization header rejected", func(t *testing.T) {
+		client := NewHTTPClient(config.Server{
+			Name:     "empty-auth",
+			Protocol: "http",
+			URL:      "http://127.0.0.1:1/mcp",
+			Headers: map[string]string{
+				"Authorization": "Bearer ",
+			},
+		}, nil)
+		defer func() { _ = client.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err := client.Call(ctx, mcp.Request{Method: "ping"})
+		if err == nil || !strings.Contains(err.Error(), "empty Authorization header") {
+			t.Fatalf("expected empty Authorization header error, got: %v", err)
+		}
+	})
+
+	t.Run("authorization header whitespace normalized", func(t *testing.T) {
+		var gotAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			var req mcp.Request
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resp, _ := mcp.NewResponse(req.ID, map[string]bool{"ok": true})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		client := NewHTTPClient(config.Server{
+			Name:     "norm-auth",
+			Protocol: "http",
+			URL:      srv.URL,
+			Headers: map[string]string{
+				"Authorization": "Bearer   tok-123  ",
+			},
+		}, nil)
+		defer func() { _ = client.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := client.Call(ctx, mcp.Request{Method: "ping"}); err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+		if gotAuth != "Bearer tok-123" {
+			t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer tok-123")
 		}
 	})
 }

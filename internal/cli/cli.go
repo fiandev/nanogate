@@ -84,7 +84,7 @@ func RenderStartup(w io.Writer, info StartupInfo) {
 		}
 		fmt.Fprintln(w, "\nNorthbound HTTP:")
 		fmt.Fprintf(w, "  Base URL:  %s\n", baseURL)
-		fmt.Fprintf(w, "  Endpoints: %s/mcp, %s/sse, %s/message, %s/healthz\n", baseURL, baseURL, baseURL, baseURL)
+		fmt.Fprintf(w, "  Endpoints: %s/mcp, %s/sse, %s/message, %s/health\n", baseURL, baseURL, baseURL, baseURL)
 		fmt.Fprintf(w, "  Auth:      %s\n", authStatus)
 	case "stdio":
 		exe := info.Executable

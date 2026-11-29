@@ -199,7 +199,7 @@ func startHTTPGateway(t *testing.T, cfg *config.Config) (baseURL string, gw *gat
 	baseURL = "http://" + cfg.Gateway.Listen
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(baseURL + "/healthz")
+		resp, err := http.Get(baseURL + "/health")
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {

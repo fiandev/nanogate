@@ -65,7 +65,7 @@ func TestRenderStartup_HTTP(t *testing.T) {
 				tc.wantURL + "/mcp",
 				tc.wantURL + "/sse",
 				tc.wantURL + "/message",
-				tc.wantURL + "/healthz",
+				tc.wantURL + "/health",
 				tc.wantAuthText,
 			} {
 				if !strings.Contains(out, want) {

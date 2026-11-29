@@ -239,11 +239,24 @@ func (c *HTTPClient) doPost(ctx context.Context, payload any) (*http.Response, e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	for k, v := range c.cfg.Headers {
+	for k, rawV := range c.cfg.Headers {
+		v := strings.TrimSpace(rawV)
+		if strings.EqualFold(k, "Authorization") {
+			if v == "" || strings.EqualFold(v, "Bearer") {
+				return nil, fmt.Errorf("http %s: empty Authorization header (check configured token or env var)", c.cfg.Name)
+			}
+			if len(v) > len("bearer ") && strings.EqualFold(v[:len("bearer ")], "bearer ") {
+				token := strings.TrimSpace(v[len("bearer "):])
+				if token == "" {
+					return nil, fmt.Errorf("http %s: empty Authorization header (check configured token or env var)", c.cfg.Name)
+				}
+				v = "Bearer " + token
+			}
+		}
 		req.Header.Set(k, v)
 	}
-	if c.cfg.AuthToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.AuthToken)
+	if token := strings.TrimSpace(c.cfg.AuthToken); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/fiandev/nanogate/internal/config"
 	"github.com/fiandev/nanogate/internal/mcp"
@@ -37,6 +38,8 @@ type StdioClient struct {
 	stdin      io.WriteCloser
 	cmd        *exec.Cmd
 	procCancel context.CancelFunc
+	stderrTail []string
+	stderrDone chan struct{}
 
 	writeMu sync.Mutex
 	wg      sync.WaitGroup
@@ -105,11 +108,14 @@ func (c *StdioClient) Start(ctx context.Context) error {
 	c.cmd = cmd
 	c.stdin = stdin
 	c.procCancel = procCancel
+	c.stderrTail = nil
+	stderrDone := make(chan struct{})
+	c.stderrDone = stderrDone
 	c.mu.Unlock()
 
 	c.wg.Add(2)
-	go c.readStdout(stdout)
-	go c.readStderr(stderr)
+	go c.readStdout(stdout, stderrDone)
+	go c.readStderr(stderr, stderrDone)
 
 	if err := c.Handshake(ctx); err != nil {
 		_ = c.Close()
@@ -291,7 +297,7 @@ func (c *StdioClient) writeLine(w io.Writer, v any) error {
 	return err
 }
 
-func (c *StdioClient) readStdout(r io.Reader) {
+func (c *StdioClient) readStdout(r io.Reader, stderrDone <-chan struct{}) {
 	defer c.wg.Done()
 	br := bufio.NewReader(r)
 
@@ -302,13 +308,28 @@ func (c *StdioClient) readStdout(r io.Reader) {
 			c.handleStdoutLine(trimmed)
 		}
 		if err != nil {
+			if stderrDone != nil {
+				select {
+				case <-stderrDone:
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
 			c.mu.Lock()
 			if !c.closed {
 				c.closed = true
+				tail := c.stderrTailLocked()
 				if errors.Is(err, io.EOF) {
-					c.closeErr = fmt.Errorf("stdio %s stdout closed: %w", c.cfg.Name, io.EOF)
+					if tail != "" {
+						c.closeErr = fmt.Errorf("stdio %s stdout closed: %w (stderr: %s)", c.cfg.Name, io.EOF, tail)
+					} else {
+						c.closeErr = fmt.Errorf("stdio %s stdout closed: %w", c.cfg.Name, io.EOF)
+					}
 				} else {
-					c.closeErr = fmt.Errorf("stdio %s stdout read: %w", c.cfg.Name, err)
+					if tail != "" {
+						c.closeErr = fmt.Errorf("stdio %s stdout read: %w (stderr: %s)", c.cfg.Name, err, tail)
+					} else {
+						c.closeErr = fmt.Errorf("stdio %s stdout read: %w", c.cfg.Name, err)
+					}
 				}
 				c.failPendingLocked()
 			}
@@ -347,19 +368,37 @@ func (c *StdioClient) handleStdoutLine(line []byte) {
 	}
 }
 
-func (c *StdioClient) readStderr(r io.Reader) {
+const maxStderrLines = 10
+
+func (c *StdioClient) readStderr(r io.Reader, stderrDone chan<- struct{}) {
 	defer c.wg.Done()
+	defer close(stderrDone)
 	br := bufio.NewReader(r)
 	for {
 		line, err := br.ReadBytes('\n')
 		msg := strings.TrimRight(string(line), "\r\n")
 		if msg != "" {
 			c.logger.Warn("child stderr", "server", c.cfg.Name, "line", msg)
+			c.mu.Lock()
+			if len(c.stderrTail) >= maxStderrLines {
+				copy(c.stderrTail, c.stderrTail[1:])
+				c.stderrTail[len(c.stderrTail)-1] = msg
+			} else {
+				c.stderrTail = append(c.stderrTail, msg)
+			}
+			c.mu.Unlock()
 		}
 		if err != nil {
 			return
 		}
 	}
+}
+
+func (c *StdioClient) stderrTailLocked() string {
+	if len(c.stderrTail) == 0 {
+		return ""
+	}
+	return strings.Join(c.stderrTail, " | ")
 }
 
 func (c *StdioClient) failPendingLocked() {
@@ -389,6 +428,15 @@ var allowedEnvKeys = []string{
 	"LC_ALL",
 	"SSL_CERT_FILE",
 	"SSL_CERT_DIR",
+	"DISPLAY",
+	"WAYLAND_DISPLAY",
+	"XDG_RUNTIME_DIR",
+	"XDG_CACHE_HOME",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"DBUS_SESSION_BUS_ADDRESS",
+	"NODE_EXTRA_CA_CERTS",
+	"PLAYWRIGHT_BROWSERS_PATH",
 }
 
 func baseEnv() []string {

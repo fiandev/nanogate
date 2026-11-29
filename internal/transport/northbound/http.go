@@ -65,7 +65,7 @@ func (s *HTTPServer) Handler() http.Handler {
 	authedMux.HandleFunc("POST /message", s.handleMessage)
 
 	root := http.NewServeMux()
-	root.HandleFunc("GET /healthz", s.handleHealthz)
+	root.HandleFunc("GET /health", s.handlehealth)
 	root.Handle("/", auth.Middleware(s.token, authedMux))
 	return root
 }
@@ -112,7 +112,7 @@ func (s *HTTPServer) closeShutdown() {
 	})
 }
 
-func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (s *HTTPServer) handlehealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
