@@ -1,0 +1,81 @@
+name: Release
+
+# Tag baru dari master, contoh: git tag v0.1.0 master && git push origin v0.1.0
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Test, build & publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Guard - tag must be on master
+        run: |
+          git fetch origin master
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "::error::Tag ${{ github.ref_name }} is not on master. Create the tag from master: git tag ${{ github.ref_name }} master"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (race)
+        run: go test -race ./...
+
+      - name: Build & publish with GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: latest
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload raw Windows .exe assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          VERSION="${{ github.ref_name }}"
+          VERSION="${VERSION#v}"
+          for ARCH in amd64 arm64; do
+            unzip -o "dist/nanogate_${VERSION}_windows_${ARCH}.zip" -d "dist/win-${ARCH}"
+            gh release upload "${{ github.ref_name }}" \
+              "dist/win-${ARCH}/nanogate.exe#nanogate-${VERSION}-windows-${ARCH}.exe" \
+              --clobber
+          done
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+
+      - name: Publish @fiandev/nanogate to npm
+        if: ${{ secrets.NPM_TOKEN != '' }}
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -e
+          VERSION="${{ github.ref_name }}"
+          VERSION="${VERSION#v}"
+          npm pkg set version="$VERSION"
+          cp ../LICENSE LICENSE
+          npm publish --access public

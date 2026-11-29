@@ -1,0 +1,65 @@
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: nanogate
+    binary: nanogate
+    main: ./cmd/nanogate
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+    flags:
+      - -trimpath
+
+archives:
+  - id: default
+    # Contoh hasil: nanogate_0.1.0_linux_amd64.tar.gz
+    #              nanogate_0.1.0_windows_amd64.zip (berisi nanogate.exe)
+    name_template: "nanogate_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+      - src: ./configs/default.yaml.example
+        dst: nanogate.yaml.example
+
+nfpms:
+  - id: nanogate
+    package_name: nanogate
+    # Satu .rpm per build Linux (x86_64 dan aarch64).
+    formats:
+      - rpm
+    vendor: fiandev
+    maintainer: fiandev <alfiansa@proton.me>
+    description: One MCP endpoint for all your MCP servers, with a tiny RAM footprint.
+    homepage: https://github.com/fiandev/nanogate
+    license: MIT
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  prerelease: auto

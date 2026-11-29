@@ -1,0 +1,129 @@
+#!/bin/sh
+# NanoGate installer — served at https://nanogate.fiandev.com/install
+#
+#   curl -fsSL https://nanogate.fiandev.com/install | sh
+#
+# Environment:
+#   NANOGATE_VERSION   release to install, e.g. 0.1.0 (default: latest release)
+#   NANOGATE_BIN_DIR   install directory (default: /usr/local/bin when
+#                      writable, otherwise ~/.local/bin)
+#   NANOGATE_NO_VERIFY set to 1 to skip SHA-256 verification (not recommended)
+#
+# Pin a version like this (note: the variable goes on `sh`, not on `curl`):
+#   curl -fsSL https://nanogate.fiandev.com/install | NANOGATE_VERSION=0.1.0 sh
+#
+# Windows is not supported by this script — download the .exe from
+# https://github.com/fiandev/nanogate/releases
+
+set -eu
+
+REPO="fiandev/nanogate"
+RELEASE_BASE="https://github.com/$REPO/releases/download"
+API_LATEST="https://api.github.com/repos/$REPO/releases/latest"
+
+info() { printf '%s\n' "nanogate: $*"; }
+die() { printf '%s\n' "nanogate: error: $*" >&2; exit 1; }
+
+download() {
+  # download <url> <dest> — curl preferred, wget as fallback
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$1" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q "$1" -O "$2"
+  else
+    die "need 'curl' or 'wget' (not found in PATH)"
+  fi
+}
+
+sha256_file() {
+  # prints the SHA-256 hex digest of $1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    die "need 'sha256sum' or 'shasum' (not found in PATH)"
+  fi
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  echo "Usage: curl -fsSL https://nanogate.fiandev.com/install | sh"
+  echo
+  echo "Environment:"
+  echo "  NANOGATE_VERSION   release to install, e.g. 0.1.0 (default: latest)"
+  echo "  NANOGATE_BIN_DIR   install directory (default: /usr/local/bin if"
+  echo "                     writable, otherwise ~/.local/bin)"
+  exit 0
+fi
+
+# --- Detect OS and architecture -------------------------------------------
+OS="$(uname -s)"
+case "$OS" in
+  Linux) OS="linux" ;;
+  Darwin) OS="darwin" ;;
+  *) die "unsupported OS: $OS (Linux and macOS only; Windows users: download the .exe from https://github.com/$REPO/releases)" ;;
+esac
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64 | amd64) ARCH="amd64" ;;
+  aarch64 | arm64) ARCH="arm64" ;;
+  *) die "unsupported architecture: $ARCH (x86_64 and arm64 only)" ;;
+esac
+
+# --- Resolve version -------------------------------------------------------
+TMP_WORK="$(mktemp -d)"
+trap 'rm -rf "$TMP_WORK"' EXIT INT TERM
+
+VERSION="${NANOGATE_VERSION:-latest}"
+if [ "$VERSION" = "latest" ]; then
+  download "$API_LATEST" "$TMP_WORK/latest.json" \
+    || die "could not fetch the latest release from the GitHub API (is there a release yet? see https://github.com/$REPO/releases)"
+  TAG="$(grep '"tag_name":' "$TMP_WORK/latest.json" | head -n 1 | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')"
+  [ -n "$TAG" ] || die "could not find a release (no releases published yet? see https://github.com/$REPO/releases)"
+else
+  TAG="v${VERSION#v}"
+fi
+VER="${TAG#v}"
+
+# --- Download, verify, install --------------------------------------------
+FILE="nanogate_${VER}_${OS}_${ARCH}.tar.gz"
+URL="$RELEASE_BASE/$TAG/$FILE"
+
+info "installing NanoGate $TAG for $OS/$ARCH ..."
+download "$URL" "$TMP_WORK/$FILE" \
+  || die "download failed ($URL) — check that release $TAG exists: https://github.com/$REPO/releases"
+
+if [ "${NANOGATE_NO_VERIFY:-0}" != "1" ]; then
+  download "$RELEASE_BASE/$TAG/checksums.txt" "$TMP_WORK/checksums.txt" \
+    || die "could not download checksums.txt for $TAG"
+  EXPECTED="$(grep -F "  $FILE" "$TMP_WORK/checksums.txt" | awk '{print $1}')"
+  [ -n "$EXPECTED" ] || die "no checksum entry for $FILE in checksums.txt"
+  ACTUAL="$(sha256_file "$TMP_WORK/$FILE")"
+  [ "$EXPECTED" = "$ACTUAL" ] || die "checksum mismatch for $FILE (expected $EXPECTED, got $ACTUAL)"
+  info "checksum OK"
+fi
+
+BIN_DIR="${NANOGATE_BIN_DIR:-}"
+if [ -z "$BIN_DIR" ]; then
+  if [ -w /usr/local/bin ]; then
+    BIN_DIR="/usr/local/bin"
+  else
+    BIN_DIR="$HOME/.local/bin"
+  fi
+fi
+mkdir -p "$BIN_DIR"
+
+tar -xzf "$TMP_WORK/$FILE" -C "$TMP_WORK" nanogate
+chmod +x "$TMP_WORK/nanogate"
+mv "$TMP_WORK/nanogate" "$BIN_DIR/nanogate"
+
+"$BIN_DIR/nanogate" --help >/dev/null 2>&1 \
+  || die "installed binary failed to run — try downloading manually from https://github.com/$REPO/releases"
+
+info "installed $BIN_DIR/nanogate ($TAG)"
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) info "note: $BIN_DIR is not in your PATH — add it with: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+esac
+info "next: create nanogate.yaml (see https://nanogate.fiandev.com/getting-started/) then run: nanogate -config nanogate.yaml"
