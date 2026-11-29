@@ -72,18 +72,18 @@ func TestMiddleware(t *testing.T) {
 			wantCalled: false,
 		},
 		{
-			name:       "empty configured token fails closed with bearer",
+			name:       "empty configured token is open with bearer",
 			token:      "",
 			headers:    map[string]string{"Authorization": "Bearer "},
-			wantStatus: http.StatusUnauthorized,
-			wantCalled: false,
+			wantStatus: http.StatusOK,
+			wantCalled: true,
 		},
 		{
-			name:       "empty configured token fails closed without headers",
+			name:       "empty configured token is open without headers",
 			token:      "",
 			headers:    nil,
-			wantStatus: http.StatusUnauthorized,
-			wantCalled: false,
+			wantStatus: http.StatusOK,
+			wantCalled: true,
 		},
 	}
 

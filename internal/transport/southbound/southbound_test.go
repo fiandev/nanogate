@@ -511,6 +511,58 @@ func TestHTTPClient(t *testing.T) {
 			}
 		})
 	}
+	t.Run("custom headers and cookies", func(t *testing.T) {
+		var gotAPIKey, gotCustom string
+		var gotCookies []*http.Cookie
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAPIKey = r.Header.Get("X-API-Key")
+			gotCustom = r.Header.Get("X-Custom")
+			gotCookies = r.Cookies()
+
+			var req mcp.Request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			resp, _ := mcp.NewResponse(req.ID, map[string]bool{"ok": true})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		client := NewHTTPClient(config.Server{
+			Name:     "hdr-http",
+			Protocol: "http",
+			URL:      srv.URL,
+			Headers: map[string]string{
+				"X-API-Key": "key-123",
+				"X-Custom":  "val-456",
+			},
+			Cookies: map[string]string{
+				"session": "sess-789",
+				"pref":    "dark",
+			},
+		}, nil)
+		defer func() { _ = client.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := client.Call(ctx, mcp.Request{Method: "ping"}); err != nil {
+			t.Fatalf("Call failed: %v", err)
+		}
+
+		if gotAPIKey != "key-123" || gotCustom != "val-456" {
+			t.Fatalf("headers = (%q, %q), want (key-123, val-456)", gotAPIKey, gotCustom)
+		}
+		cookieMap := make(map[string]string, len(gotCookies))
+		for _, ck := range gotCookies {
+			cookieMap[ck.Name] = ck.Value
+		}
+		if cookieMap["session"] != "sess-789" || cookieMap["pref"] != "dark" {
+			t.Fatalf("cookies = %v, want session=sess-789, pref=dark", cookieMap)
+		}
+	})
 }
 
 func TestDefaultInitializeParams(t *testing.T) {

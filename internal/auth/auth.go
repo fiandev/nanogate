@@ -11,12 +11,12 @@ import (
 const unauthorizedBody = `{"error":"unauthorized"}` + "\n"
 
 // Middleware enforces Bearer or X-API-Key authentication using constant-time comparison.
-// If token is empty, all requests are rejected (fail-closed).
+// If token is empty, authentication is disabled and all requests pass through.
 func Middleware(token string, next http.Handler) http.Handler {
 	expectedHash := sha256.Sum256([]byte(token))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" {
-			writeUnauthorized(w)
+			next.ServeHTTP(w, r)
 			return
 		}
 

@@ -10,3 +10,7 @@ bin
 
 # dev config for test
 nanogate.yaml
+opencode.json
+
+.env*
+!.env.example

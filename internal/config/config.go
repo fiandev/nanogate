@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -26,14 +27,16 @@ type Optimization struct {
 }
 
 type Server struct {
-	Name            string   `yaml:"name"`
-	Protocol        string   `yaml:"protocol"` // stdio | http
-	Command         string   `yaml:"command"`
-	Args            []string `yaml:"args"`
-	URL             string   `yaml:"url"`
-	AuthToken       string   `yaml:"auth_token"`
-	NamespacePrefix string   `yaml:"namespace_prefix"`
-	LazyLoad        *bool    `yaml:"lazy_load"` // default true for stdio
+	Name            string            `yaml:"name"`
+	Protocol        string            `yaml:"protocol"` // stdio | http
+	Command         string            `yaml:"command"`
+	Args            []string          `yaml:"args"`
+	URL             string            `yaml:"url"`
+	AuthToken       string            `yaml:"auth_token"`
+	Headers         map[string]string `yaml:"headers"`
+	Cookies         map[string]string `yaml:"cookies"`
+	NamespacePrefix string            `yaml:"namespace_prefix"`
+	LazyLoad        *bool             `yaml:"lazy_load"` // default true for stdio
 }
 
 // IsLazyLoad returns whether the server should be lazily spawned.
@@ -92,6 +95,16 @@ func (c *Config) Validate() error {
 		case "http":
 			if s.URL == "" {
 				return fmt.Errorf("server %s: url required", s.Name)
+			}
+			for k := range s.Headers {
+				if strings.TrimSpace(k) == "" {
+					return fmt.Errorf("server %s: header name must not be empty", s.Name)
+				}
+			}
+			for k := range s.Cookies {
+				if strings.TrimSpace(k) == "" {
+					return fmt.Errorf("server %s: cookie name must not be empty", s.Name)
+				}
 			}
 		default:
 			return fmt.Errorf("server %s: invalid protocol %q", s.Name, s.Protocol)

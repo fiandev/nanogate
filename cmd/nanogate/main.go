@@ -31,6 +31,13 @@ func main() {
 	cfgPath := resolveConfigPath(*cfgFlag)
 	logger.Info("using config", "path", cfgPath)
 
+	if envPath := config.DefaultEnvPath(); envPath != "" {
+		if err := config.LoadDotEnv(envPath); err != nil {
+			fmt.Fprintln(os.Stderr, "env file error:", err)
+			os.Exit(1)
+		}
+	}
+
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config error:", err)

@@ -6,7 +6,7 @@ gateway:
     idle_timeout_seconds: 300
 
 mcp_servers:
-- name: local_filesystem
+  - name: local_filesystem
     protocol: stdio
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]

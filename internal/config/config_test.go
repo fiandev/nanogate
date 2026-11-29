@@ -57,9 +57,11 @@ mcp_servers:
 		{
 			name: "http defaults and env expansion",
 			env: map[string]string{
-				"NG_GW_TOKEN": "gw-secret-123",
-				"NG_DB_TOKEN": "db-secret-456",
-				"NG_DB_URL":   "https://db.internal/mcp",
+				"NG_GW_TOKEN":  "gw-secret-123",
+				"NG_DB_TOKEN":  "db-secret-456",
+				"NG_DB_URL":    "https://db.internal/mcp",
+				"NG_API_KEY":   "api-key-789",
+				"NG_COOKIE_ID": "sess-xyz",
 			},
 			yaml: `
 gateway:
@@ -72,6 +74,10 @@ mcp_servers:
     protocol: http
     url: "${NG_DB_URL}"
     auth_token: "${NG_DB_TOKEN}"
+    headers:
+      X-API-Key: "${NG_API_KEY}"
+    cookies:
+      session: "${NG_COOKIE_ID}"
     namespace_prefix: "db_"
 `,
 			check: func(t *testing.T, cfg *Config) {
@@ -93,6 +99,12 @@ mcp_servers:
 				}
 				if srv.AuthToken != "db-secret-456" {
 					t.Fatalf("srv.AuthToken = %q, want db-secret-456", srv.AuthToken)
+				}
+				if srv.Headers["X-API-Key"] != "api-key-789" {
+					t.Fatalf("srv.Headers[X-API-Key] = %q, want api-key-789", srv.Headers["X-API-Key"])
+				}
+				if srv.Cookies["session"] != "sess-xyz" {
+					t.Fatalf("srv.Cookies[session] = %q, want sess-xyz", srv.Cookies["session"])
 				}
 				if srv.IsLazyLoad() {
 					t.Fatal("http server IsLazyLoad() = true, want false")
@@ -208,6 +220,30 @@ mcp_servers:
     protocol: http
 `,
 			wantErr: "url required",
+		},
+		{
+			name: "http empty header name",
+			yaml: `
+mcp_servers:
+  - name: bad_hdr
+    protocol: http
+    url: https://example.com/mcp
+    headers:
+      "": val
+`,
+			wantErr: "header name must not be empty",
+		},
+		{
+			name: "http empty cookie name",
+			yaml: `
+mcp_servers:
+  - name: bad_cookie
+    protocol: http
+    url: https://example.com/mcp
+    cookies:
+      "": val
+`,
+			wantErr: "cookie name must not be empty",
 		},
 		{
 			name:    "invalid yaml",

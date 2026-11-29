@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -237,11 +239,17 @@ func (c *HTTPClient) doPost(ctx context.Context, payload any) (*http.Response, e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range c.cfg.Headers {
+		req.Header.Set(k, v)
+	}
 	if c.cfg.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.AuthToken)
 	}
 	if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.cfg.Cookies)) {
+		req.AddCookie(&http.Cookie{Name: k, Value: c.cfg.Cookies[k]})
 	}
 
 	resp, err := c.httpClient.Do(req)
