@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/fiandev/nanogate/internal/cli"
 	"github.com/fiandev/nanogate/internal/config"
 	"github.com/fiandev/nanogate/internal/gateway"
 	"github.com/fiandev/nanogate/internal/observability"
@@ -18,6 +19,7 @@ import (
 func main() {
 	cfgFlag := flag.String("config", "", "path to gateway config (default: ./nanogate.yaml, then configs/default.yaml)")
 	isVerbose := flag.Bool("verbose", false, "toggle verbose mode (true/false)")
+	quiet := flag.Bool("quiet", false, "suppress startup UI banner")
 
 	flag.Parse()
 	logger, cleanup := observability.NewConfigurableLogger("info")
@@ -42,6 +44,28 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gateway init error:", err)
 		os.Exit(1)
+	}
+
+	if !*quiet {
+		gw.SetOnReady(func(statuses []gateway.ServerStatus) {
+			cliStatuses := make([]cli.ServerStatus, len(statuses))
+			for i, s := range statuses {
+				cliStatuses[i] = cli.ServerStatus{
+					Name:      s.Name,
+					Protocol:  s.Protocol,
+					Ready:     s.Ready,
+					Tools:     s.Tools,
+					Resources: s.Resources,
+					Prompts:   s.Prompts,
+					Err:       s.Err,
+				}
+			}
+			cli.RenderStartup(os.Stderr, cli.StartupInfo{
+				ConfigPath: cfgPath,
+				Config:     cfg,
+				Statuses:   cliStatuses,
+			})
+		})
 	}
 
 	if err := gw.Run(ctx); err != nil {
