@@ -33,6 +33,17 @@ func (h routerHandler) Handle(ctx context.Context, req mcp.Request, emit func(js
 	return h.router.Handle(ctx, req, emit)
 }
 
+// ServerStatus describes the probe result for a configured downstream server.
+type ServerStatus struct {
+	Name      string
+	Protocol  string
+	Ready     bool
+	Tools     int
+	Resources int
+	Prompts   int
+	Err       error
+}
+
 // Gateway wires configuration, child lifecycle management, capability registry,
 // request router, observability, and the northbound transport server.
 type Gateway struct {
@@ -43,6 +54,7 @@ type Gateway struct {
 	registry   *registry.Registry
 	router     *router.Router
 	northbound runner
+	onReady    func([]ServerStatus)
 }
 
 // New constructs a Gateway from cfg and logger.
@@ -107,17 +119,29 @@ func (g *Gateway) Registry() *registry.Registry { return g.registry }
 // Metrics returns the gateway metrics collector.
 func (g *Gateway) Metrics() *observability.Metrics { return g.metrics }
 
+// SetOnReady registers a callback invoked once initial server probing completes.
+func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
+	g.onReady = fn
+}
+
 // Run probes configured servers, starts the idle reaper, and serves northbound
 // traffic until ctx is cancelled or the northbound server exits.
 func (g *Gateway) Run(ctx context.Context) error {
+	statuses := make([]ServerStatus, len(g.cfg.MCPServers))
 	var wg sync.WaitGroup
-	for _, srv := range g.cfg.MCPServers {
+	for i, srv := range g.cfg.MCPServers {
 		wg.Add(1)
-		go func(s config.Server) {
+		go func(idx int, s config.Server) {
 			defer wg.Done()
+			st := ServerStatus{
+				Name:     s.Name,
+				Protocol: s.Protocol,
+			}
 			caps, err := g.manager.Probe(ctx, s.Name)
 			if err != nil {
 				g.logger.Warn("child probe failed", "server", s.Name, "error", err)
+				st.Err = err
+				statuses[idx] = st
 				return
 			}
 			g.registry.SetServer(s.Name, s.NamespacePrefix, caps)
@@ -127,13 +151,22 @@ func (g *Gateway) Run(ctx context.Context) error {
 				"resources", len(caps.Resources),
 				"prompts", len(caps.Prompts),
 			)
-		}(srv)
+			st.Ready = true
+			st.Tools = len(caps.Tools)
+			st.Resources = len(caps.Resources)
+			st.Prompts = len(caps.Prompts)
+			statuses[idx] = st
+		}(i, srv)
 	}
 	wg.Wait()
 
 	if ctx.Err() != nil {
 		_ = g.manager.Close()
 		return nil
+	}
+
+	if g.onReady != nil {
+		g.onReady(statuses)
 	}
 
 	g.manager.Start(ctx)
