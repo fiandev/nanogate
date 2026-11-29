@@ -1,0 +1,31 @@
+---
+title: NanoGate
+description: One MCP endpoint for all your MCP servers, with a tiny RAM footprint.
+template: splash
+hero:
+  tagline: Multiplex dozens of MCP servers behind a single endpoint. Lazy-loaded, cached, and written in Go.
+  actions:
+    - text: Get started
+      link: /getting-started/
+      icon: right-arrow
+    - text: Configuration reference
+      link: /reference/configuration/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+<CardGrid stagger>
+  <Card title="Lazy loading" icon="rocket">
+    `stdio` children are spawned on the first tool call, not at startup.
+  </Card>
+  <Card title="Idle pruning" icon="seti:clock">
+    Unused children are stopped after `idle_timeout_seconds` and respawned on demand.
+  </Card>
+  <Card title="Capability caching" icon="document">
+    Tools, resources and prompts are listed from cache without waking any child.
+  </Card>
+  <Card title="Fault isolation" icon="approve-check">
+    A crashing child never crashes the gateway.
+  </Card>
+</CardGrid>

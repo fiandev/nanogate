@@ -11,3 +11,18 @@ mcp_servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
     namespace_prefix: "fs_"
+
+  - name: public_memory_server
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-memory"]
+
+  - name: weather
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@dangahagan/weather-mcp@latest"]
+
+  - name: browser
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@playwright/mcp@latest"]
