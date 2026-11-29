@@ -77,7 +77,7 @@ func (c *StdioClient) Start(ctx context.Context) error {
 
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, c.cfg.Command, c.cfg.Args...)
-	cmd.Env = mergeEnv(baseEnv(), c.env)
+	cmd.Env = mergeEnv(baseEnv(), serverEnv(c.cfg.Env), c.env)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -430,6 +430,7 @@ var allowedEnvKeys = []string{
 	"SSL_CERT_DIR",
 	"DISPLAY",
 	"WAYLAND_DISPLAY",
+	"XAUTHORITY",
 	"XDG_RUNTIME_DIR",
 	"XDG_CACHE_HOME",
 	"XDG_CONFIG_HOME",
@@ -449,9 +450,27 @@ func baseEnv() []string {
 	return env
 }
 
-func mergeEnv(base, extra []string) []string {
-	idx := make(map[string]int, len(base)+len(extra))
-	out := make([]string, 0, len(base)+len(extra))
+func serverEnv(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k, v := range m {
+		if strings.TrimSpace(k) == "" || v == "" {
+			continue
+		}
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func mergeEnv(lists ...[]string) []string {
+	total := 0
+	for _, l := range lists {
+		total += len(l)
+	}
+	idx := make(map[string]int, total)
+	out := make([]string, 0, total)
 	add := func(list []string) {
 		for _, kv := range list {
 			k, _, ok := strings.Cut(kv, "=")
@@ -466,7 +485,8 @@ func mergeEnv(base, extra []string) []string {
 			out = append(out, kv)
 		}
 	}
-	add(base)
-	add(extra)
+	for _, list := range lists {
+		add(list)
+	}
 	return out
 }

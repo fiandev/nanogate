@@ -112,6 +112,40 @@ mcp_servers:
 			},
 		},
 		{
+			name: "stdio env expansion",
+			env: map[string]string{
+				"NG_DISPLAY": ":1",
+				"NG_XAUTH":   "/run/user/1000/Xauthority",
+			},
+			yaml: `
+mcp_servers:
+  - name: browser
+    protocol: stdio
+    command: bunx
+    args: ["-y", "@playwright/mcp@latest"]
+    env:
+      DISPLAY: "${NG_DISPLAY}"
+      XAUTHORITY: "${NG_XAUTH}"
+      CUSTOM_LITERAL: "value-1"
+      UNSET_VAR: "${NG_DEFINITELY_UNSET_VAR}"
+`,
+			check: func(t *testing.T, cfg *Config) {
+				srv := cfg.MCPServers[0]
+				if srv.Env["DISPLAY"] != ":1" {
+					t.Fatalf("Env[DISPLAY] = %q, want :1", srv.Env["DISPLAY"])
+				}
+				if srv.Env["XAUTHORITY"] != "/run/user/1000/Xauthority" {
+					t.Fatalf("Env[XAUTHORITY] = %q, want /run/user/1000/Xauthority", srv.Env["XAUTHORITY"])
+				}
+				if srv.Env["CUSTOM_LITERAL"] != "value-1" {
+					t.Fatalf("Env[CUSTOM_LITERAL] = %q, want value-1", srv.Env["CUSTOM_LITERAL"])
+				}
+				if srv.Env["UNSET_VAR"] != "" {
+					t.Fatalf("Env[UNSET_VAR] = %q, want empty", srv.Env["UNSET_VAR"])
+				}
+			},
+		},
+		{
 			name: "explicit values preserved",
 			yaml: `
 gateway:
@@ -244,6 +278,18 @@ mcp_servers:
       "": val
 `,
 			wantErr: "cookie name must not be empty",
+		},
+		{
+			name: "stdio empty env name",
+			yaml: `
+mcp_servers:
+  - name: bad_env
+    protocol: stdio
+    command: echo
+    env:
+      "": val
+`,
+			wantErr: "env name must not be empty",
 		},
 		{
 			name:    "invalid yaml",

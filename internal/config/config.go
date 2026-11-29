@@ -31,6 +31,7 @@ type Server struct {
 	Protocol        string            `yaml:"protocol"` // stdio | http
 	Command         string            `yaml:"command"`
 	Args            []string          `yaml:"args"`
+	Env             map[string]string `yaml:"env"`
 	URL             string            `yaml:"url"`
 	AuthToken       string            `yaml:"auth_token"`
 	Headers         map[string]string `yaml:"headers"`
@@ -87,6 +88,11 @@ func (c *Config) Validate() error {
 		case "stdio":
 			if s.Command == "" {
 				return fmt.Errorf("server %s: command required", s.Name)
+			}
+			for k := range s.Env {
+				if strings.TrimSpace(k) == "" {
+					return fmt.Errorf("server %s: env name must not be empty", s.Name)
+				}
 			}
 			if s.LazyLoad == nil {
 				t := true

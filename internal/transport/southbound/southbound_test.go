@@ -334,6 +334,54 @@ func TestStdioClient(t *testing.T) {
 			t.Fatalf("expected stderr context in crash error, got: %v", err)
 		}
 	})
+
+	t.Run("forwards XAUTHORITY and Server.Env non-empty values", func(t *testing.T) {
+		t.Setenv("XAUTHORITY", "/tmp/test-xauth")
+		t.Setenv("DISPLAY", ":99")
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		cfg := config.Server{
+			Name:     "helper-env",
+			Protocol: "stdio",
+			Command:  os.Args[0],
+			Args:     []string{"-test.run=TestHelperProcess", "--"},
+			Env: map[string]string{
+				"DISPLAY":         "", // empty expanded value must not clobber baseEnv DISPLAY
+				"WAYLAND_DISPLAY": "wayland-0",
+				"CUSTOM_VAR":      "custom-val",
+			},
+		}
+		client := NewStdioClient(cfg, logger, "GO_WANT_HELPER_PROCESS=1")
+		defer func() { _ = client.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := client.Start(ctx); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+
+		checkEnv := func(key, want string) {
+			t.Helper()
+			params, _ := json.Marshal(map[string]any{"env_key": key})
+			resp, err := client.Call(ctx, mcp.Request{Method: "echo", Params: params})
+			if err != nil {
+				t.Fatalf("Call(%s) failed: %v", key, err)
+			}
+			var got map[string]string
+			if err := json.Unmarshal(resp.Result, &got); err != nil {
+				t.Fatalf("Unmarshal(%s) failed: %v", key, err)
+			}
+			if got["env"] != want {
+				t.Fatalf("child env %s = %q, want %q", key, got["env"], want)
+			}
+		}
+
+		checkEnv("XAUTHORITY", "/tmp/test-xauth")
+		checkEnv("DISPLAY", ":99")
+		checkEnv("WAYLAND_DISPLAY", "wayland-0")
+		checkEnv("CUSTOM_VAR", "custom-val")
+	})
 }
 
 func TestHTTPClient(t *testing.T) {
