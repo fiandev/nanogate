@@ -2,7 +2,13 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import pagePlugin from "@pelagornis/page";
-import { name, version, author } from "./package.json" with { type: "json" };
+import { name, repository, author } from "./package.json" with { type: "json" };
+import { getLatestReleaseFromUrl } from "./src/lib/github";
+
+// Fall back gracefully so the docs still build offline / before the first release.
+const version = await getLatestReleaseFromUrl(repository, process.env.GITHUB_TOKEN)
+  .then((release) => release.tag_name.replace(/^v/, ""))
+  .catch(() => "dev");
 
 export default defineConfig({
   integrations: [

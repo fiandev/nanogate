@@ -1,7 +1,6 @@
 {
   "name": "nanogate",
   "type": "module",
-  "version": "0.0.1",
   "private": false,
   "repository": "https://github.com/fiandev/nanogate",
   "homepage": "https://nanogate.fiandev.com",
