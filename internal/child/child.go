@@ -46,6 +46,7 @@ var ErrServerDraining = errors.New("server is draining")
 var (
 	errUnknownServer   = errors.New("unknown server")
 	errDuplicateServer = errors.New("server already exists")
+	errDrainAborted    = errors.New("server drain aborted")
 )
 
 type entry struct {
@@ -79,6 +80,11 @@ func (e *entry) markDrainingLocked() {
 		return
 	}
 	e.draining = true
+	// Every drain cycle gets a fresh signal. A canceled Retire restores the
+	// entry to usable state, so a later Retire must not observe the stale
+	// closed channel of the aborted cycle.
+	e.drained = make(chan struct{})
+	e.drainOnce = sync.Once{}
 	e.signalDrainedLocked()
 }
 
@@ -248,7 +254,8 @@ func (m *Manager) Add(srv config.Server) error {
 // Retire marks name as draining so no new calls are accepted, waits for the
 // in-flight calls to finish, then closes the client once and removes the
 // entry. A slow call is never force-closed. On ctx cancellation the entry is
-// left draining so a later Retire can finish the cleanup.
+// restored to usable (non-draining) state so a later Retire can retry; the
+// caller is responsible for deciding whether to keep or discard it.
 func (m *Manager) Retire(ctx context.Context, name string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -263,10 +270,35 @@ func (m *Manager) Retire(ctx context.Context, name string) error {
 	e.markDrainingLocked()
 	e.mu.Unlock()
 
-	select {
-	case <-e.drained:
-	case <-ctx.Done():
-		return fmt.Errorf("retire server %s: %w", name, ctx.Err())
+	for {
+		e.mu.Lock()
+		if !e.draining {
+			e.mu.Unlock()
+			return fmt.Errorf("retire server %s: %w", name, errDrainAborted)
+		}
+		if e.activeCalls == 0 {
+			e.mu.Unlock()
+			break
+		}
+		drained := e.drained
+		e.mu.Unlock()
+
+		select {
+		case <-drained:
+			// Re-check under e.mu: a concurrent Retire may have aborted
+			// this drain cycle while we were waiting.
+		case <-ctx.Done():
+			e.mu.Lock()
+			if e.draining {
+				e.draining = false
+				// Wake any other waiters on this cycle: they must see the
+				// aborted state instead of closing a client that is live
+				// again. The next Retire gets a fresh signal channel.
+				e.drainOnce.Do(func() { close(e.drained) })
+			}
+			e.mu.Unlock()
+			return fmt.Errorf("retire server %s: %w", name, ctx.Err())
+		}
 	}
 
 	// Take the client under e.mu so concurrent closers (Close, idle pruning,
@@ -508,17 +540,32 @@ func (m *Manager) isClosed() bool {
 	return c
 }
 
-func (m *Manager) lifecycleCtx(fallback context.Context) context.Context {
+// lifecycleCtx derives the context used for a child's Start/handshake. It is
+// canceled when the gateway shuts down (m.ctx) OR when the caller's ctx is
+// canceled, so a bounded caller such as a reload probe cannot wedge on a
+// downstream server that accepts the connection but never answers. The
+// returned stop func must always be called to release the AfterFunc callback.
+func (m *Manager) lifecycleCtx(fallback context.Context) (context.Context, context.CancelFunc) {
 	m.mu.RLock()
-	ctx := m.ctx
+	parent := m.ctx
 	m.mu.RUnlock()
-	if ctx != nil {
-		return ctx
+
+	if parent == nil {
+		if fallback == nil {
+			return context.Background(), func() {}
+		}
+		return fallback, func() {}
 	}
-	if fallback != nil {
-		return fallback
+	if fallback == nil {
+		return parent, func() {}
 	}
-	return context.Background()
+
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(fallback, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (m *Manager) acquire(ctx context.Context, e *entry) (Client, error) {
@@ -610,7 +657,9 @@ func (m *Manager) startChild(ctx context.Context, cfg config.Server) (Client, er
 	if err != nil {
 		return nil, err
 	}
-	if err := client.Start(m.lifecycleCtx(ctx)); err != nil {
+	startCtx, stop := m.lifecycleCtx(ctx)
+	defer stop()
+	if err := client.Start(startCtx); err != nil {
 		_ = client.Close()
 		return nil, err
 	}

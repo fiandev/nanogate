@@ -183,14 +183,19 @@ type reloadClient struct {
 	failList    bool
 	blockCall   <-chan struct{}
 	callStarted chan struct{}
+	startFn     func(context.Context) error
+	closeErr    error
 
 	starts atomic.Int32
 	closes atomic.Int32
 	once   sync.Once
 }
 
-func (c *reloadClient) Start(context.Context) error {
+func (c *reloadClient) Start(ctx context.Context) error {
 	c.starts.Add(1)
+	if c.startFn != nil {
+		return c.startFn(ctx)
+	}
 	return nil
 }
 
@@ -232,7 +237,7 @@ func (c *reloadClient) CallStream(context.Context, mcp.Request, func(json.RawMes
 func (c *reloadClient) Notify(context.Context, mcp.Notification) error { return nil }
 func (c *reloadClient) Close() error {
 	c.closes.Add(1)
-	return nil
+	return c.closeErr
 }
 
 type reloadEnv struct {
@@ -243,6 +248,8 @@ type reloadEnv struct {
 	clients     map[string][]*reloadClient
 	blockCall   <-chan struct{}
 	callStarted chan struct{}
+	startFn     func(config.Server) func(context.Context) error
+	closeErrFn  func(config.Server) error
 }
 
 func newReloadEnv(t *testing.T, cfg *config.Config) *reloadEnv {
@@ -258,6 +265,12 @@ func newReloadEnv(t *testing.T, cfg *config.Config) *reloadEnv {
 			failList:    serverID(s) == "fail",
 			blockCall:   e.blockCall,
 			callStarted: e.callStarted,
+		}
+		if e.closeErrFn != nil {
+			c.closeErr = e.closeErrFn(s)
+		}
+		if e.startFn != nil {
+			c.startFn = e.startFn(s)
 		}
 		e.mu.Lock()
 		e.clients[s.Name] = append(e.clients[s.Name], c)
@@ -861,6 +874,240 @@ func TestReloadNow(t *testing.T) {
 			t.Fatalf("reload stats = %+v", stats)
 		}
 	})
+}
+
+func TestApplyReloadBoundedStartReleasesReloadMu(t *testing.T) {
+	alpha := testServer("alpha", "alpha")
+	env := newReloadEnv(t, baseConfig(alpha))
+	env.startFn = func(s config.Server) func(context.Context) error {
+		if s.Name != "wedged" {
+			return nil
+		}
+		return func(ctx context.Context) error {
+			// A child that accepts the connection but never answers initialize:
+			// only a canceled/bounded Start context may release it.
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		err := env.gw.applyReload(ctx, reload.Event{
+			Version: 11,
+			Config:  baseConfig(alpha, testServer("wedged", "wedged")),
+		})
+		done <- result{err: err, elapsed: time.Since(start)}
+	}()
+
+	time.Sleep(30 * time.Millisecond) // let the fake Start block
+	cancel()
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("applyReload error = %v, want context.Canceled", res.err)
+		}
+		if res.elapsed > time.Second {
+			t.Fatalf("applyReload took %s, want bounded by caller cancellation", res.elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("applyReload stayed wedged after caller cancellation")
+	}
+
+	// A follow-up reload must be able to acquire reloadMu again.
+	followDone := make(chan error, 1)
+	go func() {
+		followDone <- env.gw.applyReload(context.Background(), reload.Event{
+			Version: 12,
+			Config:  baseConfig(alpha),
+		})
+	}()
+	select {
+	case err := <-followDone:
+		if err != nil {
+			t.Fatalf("follow-up applyReload: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reloadMu is still held after a wedged probe")
+	}
+}
+
+func TestApplyReloadRetireFailureKeepsLastGood(t *testing.T) {
+	alpha := testServer("alpha", "alpha")
+	betaV1 := testServer("beta", "beta-v1")
+	betaV2 := testServer("beta", "beta-v2")
+	closeErr := errors.New("close failed")
+
+	tests := []struct {
+		name         string
+		next         []config.Server
+		failClose    bool
+		cancelRunCtx bool
+	}{
+		{name: "update close error", next: []config.Server{alpha, betaV2}, failClose: true},
+		{name: "remove close error", next: []config.Server{alpha}, failClose: true},
+		{name: "update canceled run context", next: []config.Server{alpha, betaV2}, cancelRunCtx: true},
+		{name: "remove canceled run context", next: []config.Server{alpha}, cancelRunCtx: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newReloadEnv(t, baseConfig(alpha, betaV1))
+			if tc.failClose {
+				env.closeErrFn = func(s config.Server) error {
+					if s.Name == "beta" {
+						return closeErr
+					}
+					return nil
+				}
+			}
+			if tc.cancelRunCtx {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				env.gw.runCtx = ctx
+			}
+
+			// Retire must have something to close and an in-flight call to
+			// drain; otherwise Close errors and cancel-aborts cannot occur.
+			blocked := make(chan struct{})
+			started := make(chan struct{})
+			env.blockCall = blocked
+			env.callStarted = started
+			callDone := make(chan error, 1)
+			go func() {
+				_, callErr := env.gw.Manager().Call(context.Background(), "beta", mcp.Request{
+					JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("1"), Method: "tools/call",
+				})
+				callDone <- callErr
+			}()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight call did not start")
+			}
+
+			event := reload.Event{Version: 5, Config: baseConfig(tc.next...)}
+			var err error
+			if tc.cancelRunCtx {
+				err = env.gw.applyReload(context.Background(), event)
+			} else {
+				applyDone := make(chan error, 1)
+				go func() { applyDone <- env.gw.applyReload(context.Background(), event) }()
+				close(blocked) // let the call drain so Retire reaches client.Close
+				select {
+				case err = <-applyDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("applyReload did not finish after drain")
+				}
+			}
+			if tc.cancelRunCtx {
+				close(blocked)
+			}
+			if callErr := <-callDone; callErr != nil {
+				t.Fatalf("in-flight call: %v", callErr)
+			}
+			if err == nil {
+				t.Fatal("applyReload succeeded despite failed Retire")
+			}
+			if tc.failClose && !errors.Is(err, closeErr) {
+				t.Fatalf("applyReload error = %v, want close error", err)
+			}
+			if tc.cancelRunCtx && !errors.Is(err, context.Canceled) {
+				t.Fatalf("applyReload error = %v, want context.Canceled", err)
+			}
+
+			// Last-good capabilities and definition must survive the failure.
+			if tools := toolNamesOf(env.gw); !slices.Contains(tools, "beta-v1-tool") || slices.Contains(tools, "beta-v2-tool") {
+				t.Fatalf("exposed tools after failed Retire = %v, want beta-v1-tool", tools)
+			}
+			if got := serverNames(env.gw.cfg.MCPServers); !slices.Equal(got, []string{"alpha", "beta"}) {
+				t.Fatalf("config servers after failed Retire = %v, want [alpha beta]", got)
+			}
+			for _, s := range env.gw.cfg.MCPServers {
+				if s.Name == "beta" && serverID(s) != "beta-v1" {
+					t.Fatalf("beta definition after failed Retire = %+v, want beta-v1", s)
+				}
+			}
+			if stats := env.gw.Metrics().ReloadStats(); stats.Total != 1 || stats.Failures != 1 ||
+				stats.Added != 0 || stats.Updated != 0 || stats.Removed != 0 {
+				t.Fatalf("reload stats after failed Retire = %+v", stats)
+			}
+			if st, ok := env.gw.Manager().State("beta"); !ok || st == child.StateDraining {
+				t.Fatalf("beta state after failed Retire = (%q, %v), want a usable non-draining entry", st, ok)
+			}
+
+			// With the fault cleared, the same target config retries cleanly.
+			env.closeErrFn = nil
+			env.gw.runCtx = context.Background()
+			if err := env.gw.applyReload(context.Background(), reload.Event{Version: 6, Config: baseConfig(tc.next...)}); err != nil {
+				t.Fatalf("retry applyReload: %v", err)
+			}
+			if got := serverNames(env.gw.cfg.MCPServers); !slices.Equal(got, serverNames(tc.next)) {
+				t.Fatalf("config servers after retry = %v, want %v", got, serverNames(tc.next))
+			}
+		})
+	}
+}
+
+func TestReloadNowLoadsUnderReloadMu(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nanogate.yaml")
+	writeYAML(t, path, []config.Server{testServer("beta", "beta")})
+	env := newReloadEnv(t, baseConfig(testServer("alpha", "alpha")))
+	WithConfigWatch(path, time.Millisecond, 0)(env.gw)
+
+	env.gw.reloadMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- env.gw.ReloadNow(context.Background()) }()
+
+	// While ReloadNow is blocked on reloadMu, the file changes. It must read
+	// the newest snapshot after acquiring the lock, not the stale one.
+	time.Sleep(30 * time.Millisecond)
+	writeYAML(t, path, []config.Server{testServer("gamma", "gamma")})
+	env.gw.reloadMu.Unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ReloadNow: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReloadNow did not complete")
+	}
+	if got := serverNames(env.gw.cfg.MCPServers); !slices.Equal(got, []string{"gamma"}) {
+		t.Fatalf("config servers = %v, want [gamma] (stale snapshot overwrote newer one)", got)
+	}
+}
+
+func TestApplyReloadLogsGatewayChangeWithServerChanges(t *testing.T) {
+	alpha := testServer("alpha", "alpha")
+	env := newReloadEnv(t, baseConfig(alpha))
+	next := &config.Config{
+		Gateway:    config.Gateway{Protocol: "http", Listen: ":9999", AuthToken: "TOP_SECRET_123"},
+		MCPServers: []config.Server{alpha, testServer("beta", "beta")},
+	}
+	if err := env.gw.applyReload(context.Background(), reload.Event{Version: 13, Config: next}); err != nil {
+		t.Fatalf("applyReload: %v", err)
+	}
+	logs := env.logs()
+	if !strings.Contains(logs, "restart required for changed gateway settings") || !strings.Contains(logs, "AuthToken") {
+		t.Fatalf("mixed reload did not log the restart requirement: %s", logs)
+	}
+	if strings.Contains(logs, "TOP_SECRET_123") {
+		t.Fatal("mixed reload logged a secret value")
+	}
+	if env.gw.cfg.Gateway.Protocol != "stdio" {
+		t.Fatal("non-reloadable gateway settings were applied")
+	}
+	if !slices.Contains(toolNamesOf(env.gw), "beta-tool") {
+		t.Fatal("server change was not applied in mixed reload")
+	}
 }
 
 func TestNewWithOptionsContracts(t *testing.T) {
