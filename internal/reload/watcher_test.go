@@ -143,6 +143,31 @@ func configName(t *testing.T, e Event) string {
 	return e.Config.MCPServers[0].Name
 }
 
+// waitForConfig polls ch until an event carrying a single server named name is
+// observed, returning every event consumed along the way. Unlike a fixed
+// sleep, this never races the watcher's debounce window.
+func waitForConfig(t *testing.T, ch <-chan Event, name string, timeout time.Duration) []Event {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.Now().Add(timeout)
+	var got []Event
+	for {
+		select {
+		case e := <-ch:
+			got = append(got, e)
+			if e.Err == nil && e.Config != nil && len(e.Config.MCPServers) == 1 &&
+				e.Config.MCPServers[0].Name == name {
+				return got
+			}
+		case <-ticker.C:
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for config %q; saw %+v", name, got)
+			}
+		}
+	}
+}
+
 func TestWatcherRapidEditsEmitsOnlyStableContent(t *testing.T) {
 	start := time.Now()
 	read := phasedReader(start, []phase{
@@ -297,8 +322,21 @@ func TestWatcherConcurrentRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	// Let the final content settle so at least one stable change is emitted.
-	time.Sleep(60 * time.Millisecond)
+
+	// The last concurrent writer is nondeterministic: it leaves either yamlA
+	// (the initial baseline) or yamlB on disk. A transition that starts and
+	// ends at the baseline inside one debounce window (A -> B -> A) is a no
+	// net change from the last published state, so the watcher emitting
+	// nothing for it is correct. Writing yamlC guarantees a stable change
+	// from both the baseline and any content already emitted, so the watcher
+	// must publish a config named "c".
+	if err := os.WriteFile(path, []byte(yamlC), 0o600); err != nil {
+		t.Fatalf("write settle config: %v", err)
+	}
+
+	// Bounded polling wait instead of a fixed sleep: the debounce window must
+	// elapse after the settle write before the event can appear.
+	events := waitForConfig(t, h.events, "c", 2*time.Second)
 	h.stop(t)
 
 	var last uint64
@@ -306,15 +344,18 @@ func TestWatcherConcurrentRace(t *testing.T) {
 	for {
 		select {
 		case e := <-h.events:
-			seen++
-			if e.Version != last+1 {
-				t.Fatalf("version = %d, want %d", e.Version, last+1)
-			}
-			last = e.Version
-			if e.Path != path {
-				t.Fatalf("Path = %q, want %q", e.Path, path)
-			}
+			events = append(events, e)
 		default:
+			for _, e := range events {
+				seen++
+				if e.Version != last+1 {
+					t.Fatalf("version = %d, want %d", e.Version, last+1)
+				}
+				last = e.Version
+				if e.Path != path {
+					t.Fatalf("Path = %q, want %q", e.Path, path)
+				}
+			}
 			if seen == 0 {
 				t.Fatal("no events emitted during concurrent writes")
 			}
