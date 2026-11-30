@@ -1,0 +1,29 @@
+# Hot-reload example: edit mcp_servers[] while nanogate is running to add,
+# remove, or update servers without dropping client connections.
+# Run with: ./bin/nanogate -config configs/example-hot-reload.yaml
+
+gateway:
+  protocol: stdio
+  # auth_token: "${GATEWAY_TOKEN}" # HTTP mode only; loads from ~/.nanogate/.env
+  optimization:
+    idle_timeout_seconds: 300
+
+mcp_servers:
+  - name: local_filesystem
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    namespace_prefix: "fs_"
+
+  - name: memory_graph
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-memory"]
+    namespace_prefix: "mem_"
+
+  - name: remote_api
+    protocol: http
+    url: "https://mcp.example.com/mcp"
+    auth_token: "${REMOTE_BEARER_TOKEN}" # optional Bearer token
+    namespace_prefix: "remote_"
+    lazy_load: false

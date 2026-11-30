@@ -10,7 +10,7 @@ NanoGate is developed in phases. Phase 1 (the core gateway) is complete and usab
 | Phase | Title | Status | Depends on |
 | --- | --- | --- | --- |
 | 1 | Core MCP Gateway | **Complete** | — |
-| 2 | Dynamic Config Hot-Reload | Planned | Phase 1 |
+| 2 | Dynamic Config Hot-Reload | **Complete** | Phase 1 |
 | 3 | Backend Load Balancing | Planned | Phase 1, Phase 2 |
 | 4 | Web GUI Dashboard | Planned | Phase 1–3 |
 
@@ -19,7 +19,7 @@ Each phase is additive: NanoGate keeps its current lazy-loading, fault-isolation
 ```mermaid
 flowchart LR
     P1["Phase 1 — Core Gateway<br/>Complete"]
-    P2["Phase 2 — Hot-Reload<br/>Planned"]
+    P2["Phase 2 — Hot-Reload<br/>Complete"]
     P3["Phase 3 — Load Balancing<br/>Planned"]
     P4["Phase 4 — Web Dashboard<br/>Planned"]
 
@@ -30,8 +30,7 @@ flowchart LR
     classDef done color:#dcfce7,stroke:#16a34a;
     classDef next color:#fef3c7,stroke:#d97706;
     classDef later color:#f1f5f9,stroke:#64748b;
-    class P1 done;
-    class P2 next;
+    class P1,P2 done;
     class P3,P4 later;
 ```
 
@@ -54,11 +53,11 @@ The core gateway is implemented and tested. It covers everything needed to put N
 
 For the design behind these features, see [Architecture](/concepts/architecture/), [RAM optimization](/concepts/ram-optimization/), [Namespacing](/concepts/namespacing/), and [Security](/guides/security/).
 
-## Phase 2 — Dynamic Config Hot-Reload (Planned)
+## Phase 2 — Dynamic Config Hot-Reload (Complete)
 
 **Goal:** apply changes to `nanogate.yaml` — adding, removing, or updating downstream servers — at runtime without dropping active northbound LLM client connections.
 
-Today configuration is read once at startup. With hot-reload, the gateway will watch the config file, validate and diff the new definition, and reconcile only the parts that changed. Unaffected children keep their running state and in-flight calls are never interrupted.
+Hot-reload watches the config file, validates and diffs the new definition, and reconciles only the parts that changed. Unaffected children keep their running state and in-flight calls are never interrupted. It is on by default and can be disabled with `-no-reload`; see [CLI](/reference/cli/#hot-reload) and [Configuration](/reference/configuration/#hot-reload). Only `mcp_servers[]` is live-reloadable — changes to gateway settings log `restart required`.
 
 ```mermaid
 sequenceDiagram
@@ -84,10 +83,13 @@ sequenceDiagram
 ```
 
 **Key behaviors**
-- Invalid configs are rejected atomically: the last known-good configuration stays active and an error is logged.
-- Removing a server stops its child gracefully and withdraws its namespaced capabilities from the registry.
-- Updates to a server's command, URL, or auth force a fresh probe; unchanged servers are left alone.
-- Active northbound sessions (stdio pipes and HTTP/SSE streams) remain connected throughout.
+- The watcher polls with a `SHA-256` content hash and a debounce window (`500ms` interval and `150ms` debounce by default), so partial writes and atomic-renaming editors do not trigger spurious reloads.
+- Invalid configs are rejected atomically: the last known-good configuration stays active and an error is logged. Server names are logged; secrets never are.
+- Added and updated servers follow the lazy-load lifecycle and are spawned on first call. Updated servers are drained (no new calls, in-flight calls finish) before re-probe, never force-killed; a failed probe rolls that server back to its last-good definition.
+- Removing a server stops its child gracefully and withdraws its namespaced capabilities from the registry; unchanged servers keep their running state.
+- Active northbound sessions (stdio pipes and HTTP/SSE streams) remain connected throughout. Clients receive MCP `notifications/{tools,resources,prompts}/list_changed` and should re-list; `initialize` advertises `listChanged: true`.
+- Reload counters are available in the metrics snapshot under `reload` (total, failures, added, updated, removed, last success/failure).
+- `.env` changes do not trigger reload; `${ENV}` is re-expanded from the process environment on reload. `Gateway.ReloadNow(ctx)` is a manual hook — there is no SIGHUP trigger in this phase.
 
 ## Phase 3 — Backend Load Balancing (Planned)
 
