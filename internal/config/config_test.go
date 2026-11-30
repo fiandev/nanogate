@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -317,4 +318,109 @@ mcp_servers:
 			t.Fatal("Load() succeeded on missing file, want error")
 		}
 	})
+}
+
+func TestParse(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		env     map[string]string
+		wantErr string
+		check   func(t *testing.T, cfg *Config)
+	}{
+		{
+			name: "valid with env expansion and defaults",
+			env: map[string]string{
+				"NG_PARSE_TOKEN": "expanded-token",
+			},
+			yaml: `
+gateway:
+  protocol: http
+  auth_token: "${NG_PARSE_TOKEN}"
+mcp_servers:
+  - name: svc
+    protocol: stdio
+    command: echo
+    env:
+      TOKEN: "${NG_PARSE_TOKEN}"
+`,
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Gateway.Protocol != "http" || cfg.Gateway.Listen != ":8080" {
+					t.Fatalf("gateway = %+v, want http defaults", cfg.Gateway)
+				}
+				if cfg.Gateway.AuthToken != "expanded-token" {
+					t.Fatalf("Gateway.AuthToken = %q, want expanded-token", cfg.Gateway.AuthToken)
+				}
+				if cfg.Gateway.Optimization.IdleTimeoutSeconds != 300 {
+					t.Fatalf("IdleTimeoutSeconds = %d, want 300", cfg.Gateway.Optimization.IdleTimeoutSeconds)
+				}
+				if len(cfg.MCPServers) != 1 || cfg.MCPServers[0].Env["TOKEN"] != "expanded-token" {
+					t.Fatalf("MCPServers = %+v, want expanded token", cfg.MCPServers)
+				}
+				if cfg.MCPServers[0].LazyLoad == nil || !*cfg.MCPServers[0].LazyLoad {
+					t.Fatal("LazyLoad = nil/false, want true default")
+				}
+			},
+		},
+		{
+			name:    "invalid yaml",
+			yaml:    ":\n  - [unclosed",
+			wantErr: "parse config",
+		},
+		{
+			name: "validation error",
+			yaml: `
+mcp_servers:
+  - name: bad
+    protocol: ws
+`,
+			wantErr: "invalid protocol",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := Parse([]byte(tc.yaml))
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("Parse() succeeded, want error containing %q", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Parse() error = %q, want substring %q", err.Error(), tc.wantErr)
+				}
+				if cfg != nil {
+					t.Fatalf("Parse() config = %+v, want nil on error", cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse() unexpected error: %v", err)
+			}
+			tc.check(t, cfg)
+
+			// Load must produce the same result for the same bytes.
+			p := writeTempConfig(t, tc.yaml)
+			loaded, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load() unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(cfg, loaded) {
+				t.Fatalf("Parse() = %+v, Load() = %+v; want equal", cfg, loaded)
+			}
+		})
+	}
+}
+
+func TestLoadParseErrorKeepsPath(t *testing.T) {
+	p := writeTempConfig(t, ":\n  - [unclosed")
+	_, err := Load(p)
+	if err == nil {
+		t.Fatal("Load() succeeded, want parse error")
+	}
+	if !strings.Contains(err.Error(), p) {
+		t.Fatalf("Load() error = %q, want path %q", err.Error(), p)
+	}
 }
