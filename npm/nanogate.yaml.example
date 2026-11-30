@@ -1,0 +1,23 @@
+gateway:
+  protocol: stdio # stdio | http
+  # listen: ":8080"          # http only
+  auth_token: "${GATEWAY_TOKEN}" # loads from ~/.nanogate/.env
+  optimization:
+    idle_timeout_seconds: 300
+
+mcp_servers:
+  - name: local_filesystem
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    namespace_prefix: "fs_"
+
+  # - name: remote_api
+  #   protocol: http
+  #   url: "https://mcp.example.com/mcp"
+  #   auth_token: "${REMOTE_BEARER_TOKEN}" # optional Bearer token
+  #   headers:
+  #     X-API-Key: "${REMOTE_API_KEY}"
+  #   cookies:
+  #     session: "${REMOTE_SESSION_COOKIE}"
+  #   namespace_prefix: "remote_"
