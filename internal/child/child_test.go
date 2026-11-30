@@ -71,8 +71,8 @@ func boolPtr(b bool) *bool { return &b }
 func testConfig(servers ...config.Server) *config.Config {
 	return &config.Config{
 		Gateway: config.Gateway{
-			NorthboundProtocol: "stdio",
-			Optimization:       config.Optimization{IdleTimeoutSeconds: 300},
+			Protocol:     "stdio",
+			Optimization: config.Optimization{IdleTimeoutSeconds: 300},
 		},
 		MCPServers: servers,
 	}

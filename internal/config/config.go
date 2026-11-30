@@ -16,10 +16,10 @@ type Config struct {
 }
 
 type Gateway struct {
-	NorthboundProtocol string       `yaml:"northbound_protocol"` // stdio | http
-	Listen             string       `yaml:"listen"`              // for http
-	AuthToken          string       `yaml:"auth_token"`          // Bearer/API key for http
-	Optimization       Optimization `yaml:"optimization"`
+	Protocol     string       `yaml:"protocol"`   // stdio | http
+	Listen       string       `yaml:"listen"`     // for http
+	AuthToken    string       `yaml:"auth_token"` // Bearer/API key for http
+	Optimization Optimization `yaml:"optimization"`
 }
 
 type Optimization struct {
@@ -66,12 +66,12 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) Validate() error {
-	if p := c.Gateway.NorthboundProtocol; p == "" {
-		c.Gateway.NorthboundProtocol = "stdio"
+	if p := c.Gateway.Protocol; p == "" {
+		c.Gateway.Protocol = "stdio"
 	} else if p != "stdio" && p != "http" {
-		return fmt.Errorf("invalid northbound_protocol %q", p)
+		return fmt.Errorf("invalid protocol %q", p)
 	}
-	if c.Gateway.NorthboundProtocol == "http" && c.Gateway.Listen == "" {
+	if c.Gateway.Protocol == "http" && c.Gateway.Listen == "" {
 		c.Gateway.Listen = ":8080"
 	}
 	if c.Gateway.Optimization.IdleTimeoutSeconds <= 0 {

@@ -62,7 +62,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Gateway, error) {
 	return newWithStdio(cfg, logger, os.Stdin, os.Stdout)
 }
 
-// NewWithStdio constructs a Gateway using custom stdio streams when northbound_protocol is stdio.
+// NewWithStdio constructs a Gateway using custom stdio streams when protocol is stdio.
 func NewWithStdio(cfg *config.Config, logger *slog.Logger, r io.Reader, w io.Writer) (*Gateway, error) {
 	return newWithStdio(cfg, logger, r, w)
 }
@@ -90,13 +90,13 @@ func newWithStdio(cfg *config.Config, logger *slog.Logger, r io.Reader, w io.Wri
 	handler := routerHandler{router: rtr}
 
 	var nb runner
-	switch cfg.Gateway.NorthboundProtocol {
+	switch cfg.Gateway.Protocol {
 	case "", "stdio":
 		nb = northbound.NewStdioServer(r, w, handler, logger)
 	case "http":
 		nb = northbound.NewHTTPServer(cfg.Gateway.Listen, cfg.Gateway.AuthToken, handler, logger)
 	default:
-		return nil, fmt.Errorf("unsupported northbound_protocol %q", cfg.Gateway.NorthboundProtocol)
+		return nil, fmt.Errorf("unsupported protocol %q", cfg.Gateway.Protocol)
 	}
 
 	return &Gateway{

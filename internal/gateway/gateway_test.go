@@ -59,8 +59,8 @@ func (r *fakeRunner) Run(context.Context) error {
 func TestSetOnReady(t *testing.T) {
 	cfg := &config.Config{
 		Gateway: config.Gateway{
-			NorthboundProtocol: "stdio",
-			Optimization:       config.Optimization{IdleTimeoutSeconds: 60},
+			Protocol:     "stdio",
+			Optimization: config.Optimization{IdleTimeoutSeconds: 60},
 		},
 		MCPServers: []config.Server{
 			{Name: "alpha", Protocol: "stdio"},

@@ -7,11 +7,11 @@ In `http` mode, NanoGate runs as a persistent web server that accepts MCP connec
 
 ## Configuration
 
-Set `northbound_protocol: http`, choose a `listen` address (defaults to `:8080`), and configure `auth_token`:
+Set `protocol: http`, choose a `listen` address (defaults to `:8080`), and configure `auth_token`:
 
 ```yaml
 gateway:
-  northbound_protocol: http
+  protocol: http
   listen: "127.0.0.1:8080"
   auth_token: "${GATEWAY_TOKEN}"
   optimization:

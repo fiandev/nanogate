@@ -7,7 +7,7 @@ description: Diagnose and fix common configuration, transport, and child server 
 
 | Error Message | Cause & Fix |
 | --- | --- |
-| `invalid northbound_protocol` | `gateway.northbound_protocol` must be `stdio` or `http` (or omitted for `stdio`). |
+| `invalid protocol` | `gateway.protocol` must be `stdio` or `http` (or omitted for `stdio`). |
 | `server name missing or duplicated` | Every entry under `mcp_servers` requires a non-empty, unique `name`. |
 | `server <name>: command required` | A `stdio` server is missing `command`. |
 | `server <name>: url required` | An `http` server is missing `url`. |

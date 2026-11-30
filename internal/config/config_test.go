@@ -33,8 +33,8 @@ mcp_servers:
     args: ["-y", "server-fs"]
 `,
 			check: func(t *testing.T, cfg *Config) {
-				if cfg.Gateway.NorthboundProtocol != "stdio" {
-					t.Fatalf("NorthboundProtocol = %q, want stdio", cfg.Gateway.NorthboundProtocol)
+				if cfg.Gateway.Protocol != "stdio" {
+					t.Fatalf("Protocol = %q, want stdio", cfg.Gateway.Protocol)
 				}
 				if cfg.Gateway.Listen != "" {
 					t.Fatalf("Listen = %q, want empty for stdio", cfg.Gateway.Listen)
@@ -65,7 +65,7 @@ mcp_servers:
 			},
 			yaml: `
 gateway:
-  northbound_protocol: http
+  protocol: http
   auth_token: "${NG_GW_TOKEN}"
   optimization:
     idle_timeout_seconds: -5
@@ -81,8 +81,8 @@ mcp_servers:
     namespace_prefix: "db_"
 `,
 			check: func(t *testing.T, cfg *Config) {
-				if cfg.Gateway.NorthboundProtocol != "http" {
-					t.Fatalf("NorthboundProtocol = %q, want http", cfg.Gateway.NorthboundProtocol)
+				if cfg.Gateway.Protocol != "http" {
+					t.Fatalf("Protocol = %q, want http", cfg.Gateway.Protocol)
 				}
 				if cfg.Gateway.Listen != ":8080" {
 					t.Fatalf("Listen = %q, want :8080", cfg.Gateway.Listen)
@@ -149,7 +149,7 @@ mcp_servers:
 			name: "explicit values preserved",
 			yaml: `
 gateway:
-  northbound_protocol: http
+  protocol: http
   listen: "127.0.0.1:9090"
   optimization:
     idle_timeout_seconds: 60
@@ -199,12 +199,12 @@ func TestLoad_Errors(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "invalid northbound protocol",
+			name: "invalid gateway protocol",
 			yaml: `
 gateway:
-  northbound_protocol: grpc
+  protocol: grpc
 `,
-			wantErr: "invalid northbound_protocol",
+			wantErr: "invalid protocol",
 		},
 		{
 			name: "missing server name",

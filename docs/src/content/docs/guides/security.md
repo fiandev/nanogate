@@ -7,11 +7,11 @@ NanoGate is designed to safely bridge local developer tools and remote APIs with
 
 ## 1. Northbound HTTP Authentication
 
-When `gateway.northbound_protocol` is `http`, protect the gateway by setting `gateway.auth_token`:
+When `gateway.protocol` is `http`, protect the gateway by setting `gateway.auth_token`:
 
 ```yaml
 gateway:
-  northbound_protocol: http
+  protocol: http
   listen: "127.0.0.1:8080"
   auth_token: "${GATEWAY_TOKEN}"
 ```
