@@ -304,30 +304,35 @@ func (g *Gateway) Run(ctx context.Context) error {
 // ReloadNow loads the watched config file and applies it as a synthetic event.
 // It is the hook for manual triggers such as SIGHUP.
 func (g *Gateway) ReloadNow(ctx context.Context) error {
+	// Hold reloadMu across the load as well as the apply: a watcher event
+	// cannot then land in the window between reading the file and applying it
+	// and be overwritten by an older snapshot.
 	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
 	path := g.watchPath
-	g.reloadMu.Unlock()
 	if path == "" {
 		return errors.New("config watch is not configured; cannot reload")
 	}
 
 	cfg, err := config.Load(path)
 	if err != nil {
-		return g.applyReload(ctx, reload.Event{
+		return g.applyReloadLocked(ctx, reload.Event{
 			Path: path,
 			Err:  fmt.Errorf("load config %q: %w", path, err),
 		})
 	}
-	return g.applyReload(ctx, reload.Event{Path: path, Config: cfg})
+	return g.applyReloadLocked(ctx, reload.Event{Path: path, Config: cfg})
 }
 
 // reloadOutcome is the per-change result of one reconciliation pass.
 type reloadOutcome struct {
-	change     reload.Change
-	ok         bool
-	caps       mcp.Capabilities
-	err        error
-	rolledBack bool
+	change       reload.Change
+	ok           bool
+	caps         mcp.Capabilities
+	err          error
+	rolledBack   bool
+	keepLastGood bool
 }
 
 // applyReload atomically reconciles manager, registry and config with ev.
@@ -336,7 +341,11 @@ type reloadOutcome struct {
 func (g *Gateway) applyReload(ctx context.Context, ev reload.Event) error {
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
+	return g.applyReloadLocked(ctx, ev)
+}
 
+// applyReloadLocked implements applyReload. The caller must hold reloadMu.
+func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error {
 	if ev.Err != nil || ev.Config == nil {
 		err := ev.Err
 		if err == nil {
@@ -349,13 +358,14 @@ func (g *Gateway) applyReload(ctx context.Context, ev reload.Event) error {
 	}
 
 	diff := reload.DiffConfigs(g.cfg, ev.Config)
+	if diff.GatewayOnly {
+		// Gateway settings (protocol, listen, auth, optimization) require a
+		// restart, even when server changes are applied in the same reload.
+		// Log only changed field names, never their values.
+		g.logger.Info("restart required for changed gateway settings",
+			"changed_fields", changedGatewayFields(g.cfg.Gateway, ev.Config.Gateway))
+	}
 	if !diff.HasServerChanges() {
-		if diff.GatewayOnly {
-			// Gateway settings (protocol, listen, auth, optimization) require a
-			// restart. Log only changed field names, never their values.
-			g.logger.Info("restart required for changed gateway settings",
-				"changed_fields", changedGatewayFields(g.cfg.Gateway, ev.Config.Gateway))
-		}
 		return nil
 	}
 
@@ -380,6 +390,18 @@ func (g *Gateway) applyReload(ctx context.Context, ev reload.Event) error {
 		case reload.Removed, reload.Updated:
 			if err := g.manager.Retire(runCtx, ch.Name); err != nil {
 				outcomes[i].err = fmt.Errorf("retire server %s: %w", ch.Name, err)
+				outcomes[i].keepLastGood = true
+				// A failed Retire may have removed the manager entry (e.g. a
+				// client Close error). Re-register the last-good definition so
+				// the manager matches the preserved config and a later reload
+				// can retry cleanly. A canceled drain restores the entry in
+				// place, so there is nothing to re-add in that case.
+				if _, ok := g.manager.State(ch.Name); !ok {
+					if addErr := g.manager.Add(ch.Before); addErr != nil {
+						outcomes[i].err = errors.Join(outcomes[i].err,
+							fmt.Errorf("restore server %s after failed retire: %w", ch.Name, addErr))
+					}
+				}
 				continue
 			}
 			if ch.Kind == reload.Removed {
@@ -460,16 +482,22 @@ func (g *Gateway) applyReload(ctx context.Context, ev reload.Event) error {
 				}
 				applied[ch.Name] = ch.After
 				updated++
-			case out.rolledBack:
-				// Keep the last known-good caps and definition for this server.
+			case out.rolledBack, out.keepLastGood:
+				// Keep the last known-good caps (already in published) and
+				// definition for this server so a later reload can retry.
 				applied[ch.Name] = ch.Before
 			default:
 				delete(published, ch.Name)
 			}
 		case reload.Removed:
-			delete(published, ch.Name)
-			if out.ok {
-				removed++
+			if out.keepLastGood {
+				// Retire failed: withdraw nothing, including the config entry.
+				applied[ch.Name] = ch.Before
+			} else {
+				delete(published, ch.Name)
+				if out.ok {
+					removed++
+				}
 			}
 		}
 	}
@@ -512,10 +540,24 @@ func (g *Gateway) applyReload(ctx context.Context, ev reload.Event) error {
 	next := *ev.Config
 	next.Gateway = g.cfg.Gateway
 	next.MCPServers = make([]config.Server, 0, len(applied))
-	for _, s := range ev.Config.MCPServers {
-		if def, ok := applied[s.Name]; ok {
+	// Include names kept by a failed Retire even though the new config omits
+	// them, so last-good definitions survive for a later retry. Old order is
+	// kept first, then any newly added names.
+	seen := make(map[string]struct{}, len(applied))
+	appendApplied := func(name string) {
+		if _, dup := seen[name]; dup {
+			return
+		}
+		if def, ok := applied[name]; ok {
+			seen[name] = struct{}{}
 			next.MCPServers = append(next.MCPServers, def)
 		}
+	}
+	for _, s := range g.cfg.MCPServers {
+		appendApplied(s.Name)
+	}
+	for _, s := range ev.Config.MCPServers {
+		appendApplied(s.Name)
 	}
 	g.cfg = &next
 

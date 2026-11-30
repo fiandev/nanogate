@@ -128,5 +128,5 @@ The metrics snapshot includes a `reload` object with cumulative reload counters:
 | --- | --- |
 | `total` | Reload attempts, whether accepted or rejected. |
 | `failures` | Rejected reloads (invalid config or read/parse error). |
-| `added`, `updated`, `removed` | Server changes applied by successful reloads. |
+| `added`, `updated`, `removed` | Server changes recorded for reload attempts, including failed reloads. |
 | `last_success_unix`, `last_failure_unix` | Unix timestamp of the last accepted / rejected reload (`0` if none yet). |

@@ -230,6 +230,15 @@ func TestIdlePruningAndRespawn(t *testing.T) {
 		t.Fatalf("eager state after idle = %q, want %q (must not be pruned)", st, StateRunning)
 	}
 
+	// stopIdle publishes the state before refreshing the metrics snapshot;
+	// poll briefly so the assertion cannot land in that small window.
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if snap := metrics.Snapshot(); snap.ActiveChildren == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	snap := metrics.Snapshot()
 	if snap.ActiveChildren != 1 {
 		t.Fatalf("ActiveChildren = %d, want 1", snap.ActiveChildren)
@@ -491,6 +500,69 @@ func TestProbe(t *testing.T) {
 	}
 }
 
+func TestProbeStartHonorsCallerContext(t *testing.T) {
+	tests := []struct {
+		name    string
+		ctxFn   func() (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "caller deadline bounds the initialize handshake",
+			ctxFn: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 40*time.Millisecond)
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "caller cancellation bounds the initialize handshake",
+			ctxFn: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				go func() {
+					time.Sleep(40 * time.Millisecond)
+					cancel()
+				}()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var started atomic.Bool
+			cfg := testConfig(config.Server{
+				Name: "blocked", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true),
+			})
+			mgr, err := NewManager(cfg, func(config.Server) (Client, error) {
+				return &fakeClient{
+					startFn: func(ctx context.Context) error {
+						started.Store(true)
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				}, nil
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer mgr.Close()
+
+			ctx, cancel := tc.ctxFn()
+			defer cancel()
+			start := time.Now()
+			if _, err := mgr.Probe(ctx, "blocked"); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Probe error = %v, want %v", err, tc.wantErr)
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("Probe took %s, want a promptly bounded start", elapsed)
+			}
+			if !started.Load() {
+				t.Fatal("fake client Start was never called")
+			}
+		})
+	}
+}
+
 func waitForState(t *testing.T, mgr *Manager, server string, want State) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -659,8 +731,10 @@ func TestRetireCanceledWaitsForInFlightCall(t *testing.T) {
 	if err := mgr.Retire(ctx, "slow"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Retire with canceled ctx error = %v, want DeadlineExceeded", err)
 	}
-	if st, ok := mgr.State("slow"); !ok || st != StateDraining {
-		t.Fatalf("state after canceled Retire = (%q, %v), want (%q, true)", st, ok, StateDraining)
+	// A canceled drain must not orphan a permanently draining entry: the
+	// server is usable again and a later Retire can retry.
+	if st, ok := mgr.State("slow"); !ok || st == StateDraining {
+		t.Fatalf("state after canceled Retire = (%q, %v), want a usable non-draining entry", st, ok)
 	}
 	if got := closes.Load(); got != 0 {
 		t.Fatalf("closes after canceled Retire = %d, want 0", got)
@@ -670,11 +744,48 @@ func TestRetireCanceledWaitsForInFlightCall(t *testing.T) {
 	if err := <-callDone; err != nil {
 		t.Fatalf("in-flight Call error: %v", err)
 	}
+	if _, err := mgr.Call(context.Background(), "slow", mcp.Request{
+		JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("2"), Method: "ping",
+	}); err != nil {
+		t.Fatalf("Call after canceled Retire: %v", err)
+	}
 	if err := mgr.Retire(context.Background(), "slow"); err != nil {
 		t.Fatalf("second Retire: %v", err)
 	}
 	if got := closes.Load(); got != 1 {
 		t.Fatalf("closes after completed Retire = %d, want 1", got)
+	}
+	// The removed name can be registered again without a duplicate error.
+	if err := mgr.Add(config.Server{Name: "slow", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)}); err != nil {
+		t.Fatalf("Add after complete Retire: %v", err)
+	}
+}
+
+func TestRetireCloseErrorRemovesEntry(t *testing.T) {
+	closeErr := errors.New("close failed")
+	cfg := testConfig(config.Server{Name: "srv", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)})
+	mgr, err := NewManager(cfg, func(config.Server) (Client, error) {
+		return &fakeClient{closeFn: func() error { return closeErr }}, nil
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.Call(context.Background(), "srv", mcp.Request{
+		JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("1"), Method: "ping",
+	}); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if err := mgr.Retire(context.Background(), "srv"); !errors.Is(err, closeErr) {
+		t.Fatalf("Retire error = %v, want close error", err)
+	}
+	if _, ok := mgr.State("srv"); ok {
+		t.Fatal("server with failed Close is still registered")
+	}
+	// No half-retired entry may remain: callers can re-register the name.
+	if err := mgr.Add(config.Server{Name: "srv", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)}); err != nil {
+		t.Fatalf("Add after failed Close: %v", err)
 	}
 }
 
