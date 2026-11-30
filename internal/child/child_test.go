@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -484,6 +486,422 @@ func TestProbe(t *testing.T) {
 			}
 			if st, _ := mgr.State("srv"); st != tc.wantState {
 				t.Fatalf("state after Probe = %q, want %q", st, tc.wantState)
+			}
+		})
+	}
+}
+
+func waitForState(t *testing.T, mgr *Manager, server string, want State) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, ok := mgr.State(server); ok && st == want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	st, ok := mgr.State(server)
+	t.Fatalf("state of %s = (%q, %v), want (%q, true)", server, st, ok, want)
+}
+
+func TestRetireDrainsInFlight(t *testing.T) {
+	tests := []struct {
+		name string
+		op   func(context.Context, *Manager) error
+	}{
+		{
+			name: "Call",
+			op: func(ctx context.Context, m *Manager) error {
+				_, err := m.Call(ctx, "slow", mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("2"), Method: "ping"})
+				return err
+			},
+		},
+		{
+			name: "CallStream",
+			op: func(ctx context.Context, m *Manager) error {
+				return m.CallStream(ctx, "slow", mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("2"), Method: "ping"}, func(json.RawMessage) error { return nil })
+			},
+		},
+		{
+			name: "Notify",
+			op: func(ctx context.Context, m *Manager) error {
+				return m.Notify(ctx, "slow", mcp.Notification{JSONRPC: mcp.JSONRPCVersion, Method: "ping"})
+			},
+		},
+		{
+			name: "Probe",
+			op: func(ctx context.Context, m *Manager) error {
+				_, err := m.Probe(ctx, "slow")
+				return err
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			callStarted := make(chan struct{}, 1)
+			releaseCall := make(chan struct{})
+			var closes atomic.Int32
+
+			cfg := testConfig(config.Server{Name: "slow", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)})
+			metrics := observability.NewMetrics()
+			mgr, err := NewManager(cfg, func(config.Server) (Client, error) {
+				return &fakeClient{
+					callFn: func(ctx context.Context, req mcp.Request) (mcp.Response, error) {
+						select {
+						case callStarted <- struct{}{}:
+						default:
+						}
+						<-releaseCall
+						return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Result: json.RawMessage(`{}`)}, nil
+					},
+					closeFn: func() error { closes.Add(1); return nil },
+				}, nil
+			}, metrics, nil)
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer mgr.Close()
+
+			req := mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("1"), Method: "slow/op"}
+			callDone := make(chan error, 1)
+			go func() {
+				_, callErr := mgr.Call(context.Background(), "slow", req)
+				callDone <- callErr
+			}()
+			select {
+			case <-callStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight call never started")
+			}
+
+			retireDone := make(chan error, 1)
+			go func() { retireDone <- mgr.Retire(context.Background(), "slow") }()
+
+			waitForState(t, mgr, "slow", StateDraining)
+			if got := closes.Load(); got != 0 {
+				t.Fatalf("closes during drain = %d, want 0 (no forced close)", got)
+			}
+			select {
+			case err := <-retireDone:
+				t.Fatalf("Retire returned before in-flight call finished: %v", err)
+			default:
+			}
+
+			if err := tc.op(context.Background(), mgr); !errors.Is(err, ErrServerDraining) {
+				t.Fatalf("%s while draining error = %v, want ErrServerDraining", tc.name, err)
+			}
+
+			close(releaseCall)
+			select {
+			case err := <-callDone:
+				if err != nil {
+					t.Fatalf("in-flight Call error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight call was blocked by Retire")
+			}
+			select {
+			case err := <-retireDone:
+				if err != nil {
+					t.Fatalf("Retire error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Retire did not finish after drain")
+			}
+
+			if got := closes.Load(); got != 1 {
+				t.Fatalf("closes after Retire = %d, want 1", got)
+			}
+			if _, ok := mgr.State("slow"); ok {
+				t.Fatal("retired server still present in State")
+			}
+			if snap := metrics.Snapshot(); snap.ActiveChildren != 0 {
+				t.Fatalf("ActiveChildren after Retire = %d, want 0", snap.ActiveChildren)
+			}
+		})
+	}
+}
+
+func TestRetireCanceledWaitsForInFlightCall(t *testing.T) {
+	callStarted := make(chan struct{}, 1)
+	releaseCall := make(chan struct{})
+	var closes atomic.Int32
+
+	cfg := testConfig(config.Server{Name: "slow", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)})
+	mgr, err := NewManager(cfg, func(config.Server) (Client, error) {
+		return &fakeClient{
+			callFn: func(ctx context.Context, req mcp.Request) (mcp.Response, error) {
+				select {
+				case callStarted <- struct{}{}:
+				default:
+				}
+				<-releaseCall
+				return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID}, nil
+			},
+			closeFn: func() error { closes.Add(1); return nil },
+		}, nil
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	callDone := make(chan error, 1)
+	go func() {
+		_, callErr := mgr.Call(context.Background(), "slow", mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("1"), Method: "slow/op"})
+		callDone <- callErr
+	}()
+	<-callStarted
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := mgr.Retire(ctx, "slow"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Retire with canceled ctx error = %v, want DeadlineExceeded", err)
+	}
+	if st, ok := mgr.State("slow"); !ok || st != StateDraining {
+		t.Fatalf("state after canceled Retire = (%q, %v), want (%q, true)", st, ok, StateDraining)
+	}
+	if got := closes.Load(); got != 0 {
+		t.Fatalf("closes after canceled Retire = %d, want 0", got)
+	}
+
+	close(releaseCall)
+	if err := <-callDone; err != nil {
+		t.Fatalf("in-flight Call error: %v", err)
+	}
+	if err := mgr.Retire(context.Background(), "slow"); err != nil {
+		t.Fatalf("second Retire: %v", err)
+	}
+	if got := closes.Load(); got != 1 {
+		t.Fatalf("closes after completed Retire = %d, want 1", got)
+	}
+}
+
+func TestAddDuplicateAndRetireUnknown(t *testing.T) {
+	tests := []struct {
+		name    string
+		run     func(*Manager) error
+		wantMsg string
+	}{
+		{
+			name: "duplicate Add",
+			run: func(m *Manager) error {
+				return m.Add(config.Server{Name: "srv", Protocol: "stdio", Command: "echo"})
+			},
+			wantMsg: "already exists",
+		},
+		{
+			name: "unknown Retire",
+			run: func(m *Manager) error {
+				return m.Retire(context.Background(), "missing")
+			},
+			wantMsg: "unknown server",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(config.Server{Name: "srv", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)})
+			mgr, err := NewManager(cfg, func(config.Server) (Client, error) { return &fakeClient{}, nil }, nil, nil)
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer mgr.Close()
+
+			err = tc.run(mgr)
+			if err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("error = %v, want error containing %q", err, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestAddNewServerIsUsable(t *testing.T) {
+	mgr, err := NewManager(testConfig(), func(config.Server) (Client, error) {
+		return &fakeClient{callFn: func(_ context.Context, req mcp.Request) (mcp.Response, error) {
+			return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Result: json.RawMessage(`{"tools":[{"name":"search","inputSchema":{}}]}`)}, nil
+		}}, nil
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	if err := mgr.Add(config.Server{Name: "added", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if st, ok := mgr.State("added"); !ok || st != StateStopped {
+		t.Fatalf("state after Add = (%q, %v), want (%q, true)", st, ok, StateStopped)
+	}
+	caps, err := mgr.Probe(context.Background(), "added")
+	if err != nil {
+		t.Fatalf("Probe added server: %v", err)
+	}
+	if len(caps.Tools) != 1 {
+		t.Fatalf("Probe tools = %+v, want 1 tool", caps.Tools)
+	}
+	if _, err := mgr.Call(context.Background(), "added", mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("1"), Method: "tools/call"}); err != nil {
+		t.Fatalf("Call added server: %v", err)
+	}
+	if err := mgr.Retire(context.Background(), "added"); err != nil {
+		t.Fatalf("Retire added server: %v", err)
+	}
+	if _, ok := mgr.State("added"); ok {
+		t.Fatal("added server still present after Retire")
+	}
+}
+
+func TestDoubleRetire(t *testing.T) {
+	tests := []struct {
+		name       string
+		concurrent bool
+	}{
+		{name: "sequential"},
+		{name: "concurrent", concurrent: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var closes atomic.Int32
+			cfg := testConfig(config.Server{Name: "srv", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)})
+			mgr, err := NewManager(cfg, func(config.Server) (Client, error) {
+				return &fakeClient{closeFn: func() error { closes.Add(1); return nil }}, nil
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer mgr.Close()
+
+			if _, err := mgr.Call(context.Background(), "srv", mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("1"), Method: "ping"}); err != nil {
+				t.Fatalf("Call: %v", err)
+			}
+
+			if tc.concurrent {
+				start := make(chan struct{})
+				errs := make([]error, 2)
+				var wg sync.WaitGroup
+				for i := range errs {
+					wg.Add(1)
+					go func(i int) {
+						defer wg.Done()
+						<-start
+						errs[i] = mgr.Retire(context.Background(), "srv")
+					}(i)
+				}
+				close(start)
+				done := make(chan struct{})
+				go func() { wg.Wait(); close(done) }()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("concurrent Retire calls did not finish")
+				}
+			} else {
+				if err := mgr.Retire(context.Background(), "srv"); err != nil {
+					t.Fatalf("first Retire: %v", err)
+				}
+				if err := mgr.Retire(context.Background(), "srv"); err == nil {
+					t.Fatal("second Retire of unknown server returned nil")
+				}
+			}
+
+			if got := closes.Load(); got != 1 {
+				t.Fatalf("closes after double Retire = %d, want 1", got)
+			}
+			if _, ok := mgr.State("srv"); ok {
+				t.Fatal("server still present after Retire")
+			}
+		})
+	}
+}
+
+func TestConcurrentReconciliation(t *testing.T) {
+	tests := []struct {
+		name string
+		ops  int
+	}{
+		{name: "moderate contention", ops: 40},
+		{name: "high contention", ops: 100},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(
+				config.Server{Name: "a", Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)},
+				config.Server{Name: "b", Protocol: "http", URL: "http://localhost:1", LazyLoad: boolPtr(false)},
+			)
+			mgr, err := NewManager(cfg, func(config.Server) (Client, error) { return &fakeClient{}, nil }, nil, nil)
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			mgr.Start(ctx)
+
+			var added atomic.Int32
+			var wg sync.WaitGroup
+			run := func(fn func()) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					fn()
+				}()
+			}
+			req := mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage("1"), Method: "ping"}
+
+			for i := 0; i < 2; i++ {
+				run(func() {
+					for j := 0; j < tc.ops; j++ {
+						_, _ = mgr.Call(ctx, "a", req)
+						_ = mgr.CallStream(ctx, "b", req, func(json.RawMessage) error { return nil })
+						_ = mgr.Notify(ctx, "a", mcp.Notification{JSONRPC: mcp.JSONRPCVersion, Method: "ping"})
+					}
+				})
+			}
+			for i := 0; i < 2; i++ {
+				run(func() {
+					for j := 0; j < tc.ops; j++ {
+						_, _ = mgr.Probe(ctx, "a")
+						_, _ = mgr.Probe(ctx, "b")
+					}
+				})
+			}
+			run(func() {
+				for j := 0; j < tc.ops; j++ {
+					mgr.State("a")
+					mgr.State("b")
+					mgr.State("missing")
+				}
+			})
+			run(func() {
+				for j := 0; j < tc.ops; j++ {
+					name := fmt.Sprintf("dyn-%d", added.Add(1))
+					if err := mgr.Add(config.Server{Name: name, Protocol: "stdio", Command: "echo", LazyLoad: boolPtr(true)}); err != nil {
+						t.Errorf("Add %s: %v", name, err)
+						continue
+					}
+					_, _ = mgr.Call(ctx, name, req)
+				}
+			})
+			run(func() {
+				for j := 0; j < tc.ops; j++ {
+					_ = mgr.Retire(ctx, "a")
+					if j%5 == 0 {
+						_ = mgr.Retire(ctx, "b")
+					}
+				}
+			})
+
+			done := make(chan struct{})
+			go func() { wg.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("concurrent reconciliation operations did not finish")
+			}
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
 			}
 		})
 	}

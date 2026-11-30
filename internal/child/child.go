@@ -37,6 +37,15 @@ const (
 	StateStarting State = "starting"
 	StateRunning  State = "running"
 	StateFailed   State = "failed"
+	StateDraining State = "draining"
+)
+
+// ErrServerDraining is returned when a call targets a server being retired.
+var ErrServerDraining = errors.New("server is draining")
+
+var (
+	errUnknownServer   = errors.New("unknown server")
+	errDuplicateServer = errors.New("server already exists")
 )
 
 type entry struct {
@@ -48,6 +57,37 @@ type entry struct {
 	lastUsed    time.Time
 	lastErr     error
 	startDone   chan struct{}
+
+	// draining is set by Retire before waiting for activeCalls to drop to
+	// zero. drained is closed at that point; drainOnce guards the close.
+	draining  bool
+	drained   chan struct{}
+	drainOnce sync.Once
+}
+
+func newEntry(srv config.Server) *entry {
+	return &entry{
+		cfg:     srv,
+		state:   StateStopped,
+		drained: make(chan struct{}),
+	}
+}
+
+// markDrainingLocked must be called with e.mu held.
+func (e *entry) markDrainingLocked() {
+	if e.draining {
+		return
+	}
+	e.draining = true
+	e.signalDrainedLocked()
+}
+
+// signalDrainedLocked must be called with e.mu held.
+func (e *entry) signalDrainedLocked() {
+	if !e.draining || e.activeCalls != 0 {
+		return
+	}
+	e.drainOnce.Do(func() { close(e.drained) })
 }
 
 // Option configures a Manager.
@@ -79,7 +119,7 @@ type Manager struct {
 	reaperInterval time.Duration
 	now            func() time.Time
 
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed bool
@@ -121,15 +161,32 @@ func NewManager(
 	}
 
 	for _, srv := range cfg.MCPServers {
-		m.servers[srv.Name] = &entry{
-			cfg:   srv,
-			state: StateStopped,
-		}
+		m.servers[srv.Name] = newEntry(srv)
 	}
 
 	m.reaper = optimize.NewReaper(m.idleTimeout, m.reaperInterval, m.idleCandidates, m.stopIdle)
 	m.syncResourceMetrics()
 	return m, nil
+}
+
+// lookup returns the entry for name under the manager's read lock. Callers
+// must never hold m.mu while waiting on an entry or on a client call.
+func (m *Manager) lookup(name string) (*entry, bool) {
+	m.mu.RLock()
+	e, ok := m.servers[name]
+	m.mu.RUnlock()
+	return e, ok
+}
+
+// entries snapshots the current entries under the manager's read lock.
+func (m *Manager) entries() []*entry {
+	m.mu.RLock()
+	out := make([]*entry, 0, len(m.servers))
+	for _, e := range m.servers {
+		out = append(out, e)
+	}
+	m.mu.RUnlock()
+	return out
 }
 
 // Start begins background idle pruning and starts any non-lazy servers.
@@ -146,11 +203,11 @@ func (m *Manager) Start(ctx context.Context) {
 
 	m.reaper.Start(runCtx)
 
-	for name, e := range m.servers {
+	for _, e := range m.entries() {
 		if !e.cfg.IsLazyLoad() {
 			client, err := m.acquire(runCtx, e)
 			if err != nil {
-				m.logger.Warn("eager child start failed", "server", name, "error", err)
+				m.logger.Warn("eager child start failed", "server", e.cfg.Name, "error", err)
 				continue
 			}
 			m.release(e, client, nil)
@@ -160,20 +217,88 @@ func (m *Manager) Start(ctx context.Context) {
 
 // State returns the current lifecycle state of the named server.
 func (m *Manager) State(server string) (State, bool) {
-	e, ok := m.servers[server]
+	e, ok := m.lookup(server)
 	if !ok {
 		return "", false
 	}
 	e.mu.Lock()
-	s := e.state
+	s, draining := e.state, e.draining
 	e.mu.Unlock()
+	if draining {
+		return StateDraining, true
+	}
 	return s, true
+}
+
+// Add registers a new server with the manager. It is used by runtime config
+// reconciliation; the new entry follows the usual lazy-spawn/probe lifecycle.
+func (m *Manager) Add(srv config.Server) error {
+	m.mu.Lock()
+	if _, exists := m.servers[srv.Name]; exists {
+		m.mu.Unlock()
+		return fmt.Errorf("add server %s: %w", srv.Name, errDuplicateServer)
+	}
+	m.servers[srv.Name] = newEntry(srv)
+	m.mu.Unlock()
+
+	m.syncResourceMetrics()
+	return nil
+}
+
+// Retire marks name as draining so no new calls are accepted, waits for the
+// in-flight calls to finish, then closes the client once and removes the
+// entry. A slow call is never force-closed. On ctx cancellation the entry is
+// left draining so a later Retire can finish the cleanup.
+func (m *Manager) Retire(ctx context.Context, name string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	e, ok := m.lookup(name)
+	if !ok {
+		return fmt.Errorf("retire server %s: %w", name, errUnknownServer)
+	}
+
+	e.mu.Lock()
+	e.markDrainingLocked()
+	e.mu.Unlock()
+
+	select {
+	case <-e.drained:
+	case <-ctx.Done():
+		return fmt.Errorf("retire server %s: %w", name, ctx.Err())
+	}
+
+	// Take the client under e.mu so concurrent closers (Close, idle pruning,
+	// fault isolation) cannot close it twice.
+	e.mu.Lock()
+	c := e.client
+	e.client = nil
+	e.state = StateStopped
+	e.mu.Unlock()
+
+	var closeErr error
+	if c != nil {
+		if err := c.Close(); err != nil {
+			closeErr = fmt.Errorf("retire server %s: close client: %w", name, err)
+		}
+	}
+
+	m.mu.Lock()
+	if current, ok := m.servers[name]; ok && current == e {
+		delete(m.servers, name)
+	}
+	m.mu.Unlock()
+
+	m.syncResourceMetrics()
+	m.logger.Info("retired child", "server", name)
+	return closeErr
 }
 
 // Call dispatches a JSON-RPC request to the named child server, lazily
 // spawning it if needed with singleflight deduplication.
 func (m *Manager) Call(ctx context.Context, server string, req mcp.Request) (mcp.Response, error) {
-	e, ok := m.servers[server]
+	e, ok := m.lookup(server)
 	if !ok {
 		return mcp.Response{}, fmt.Errorf("unknown server %q", server)
 	}
@@ -196,7 +321,7 @@ func (m *Manager) Call(ctx context.Context, server string, req mcp.Request) (mcp
 
 // CallStream dispatches a streaming JSON-RPC request to the named child server.
 func (m *Manager) CallStream(ctx context.Context, server string, req mcp.Request, onChunk func(json.RawMessage) error) error {
-	e, ok := m.servers[server]
+	e, ok := m.lookup(server)
 	if !ok {
 		return fmt.Errorf("unknown server %q", server)
 	}
@@ -219,7 +344,7 @@ func (m *Manager) CallStream(ctx context.Context, server string, req mcp.Request
 
 // Notify sends a JSON-RPC notification to the named child server.
 func (m *Manager) Notify(ctx context.Context, server string, notif mcp.Notification) error {
-	e, ok := m.servers[server]
+	e, ok := m.lookup(server)
 	if !ok {
 		return fmt.Errorf("unknown server %q", server)
 	}
@@ -243,7 +368,7 @@ func (m *Manager) Notify(ctx context.Context, server string, notif mcp.Notificat
 // Probe spawns the server if needed, queries tools/list, resources/list, and
 // prompts/list (ignoring MethodNotFound), and stops it immediately if lazy_load is true.
 func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, error) {
-	e, ok := m.servers[server]
+	e, ok := m.lookup(server)
 	if !ok {
 		return mcp.Capabilities{}, fmt.Errorf("unknown server %q", server)
 	}
@@ -352,7 +477,7 @@ func (m *Manager) Close() error {
 	m.reaper.Stop()
 
 	var errs []error
-	for _, e := range m.servers {
+	for _, e := range m.entries() {
 		e.mu.Lock()
 		for e.state == StateStarting && e.startDone != nil {
 			ch := e.startDone
@@ -377,16 +502,16 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) isClosed() bool {
-	m.mu.Lock()
+	m.mu.RLock()
 	c := m.closed
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	return c
 }
 
 func (m *Manager) lifecycleCtx(fallback context.Context) context.Context {
-	m.mu.Lock()
+	m.mu.RLock()
 	ctx := m.ctx
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if ctx != nil {
 		return ctx
 	}
@@ -406,6 +531,10 @@ func (m *Manager) acquire(ctx context.Context, e *entry) (Client, error) {
 		if m.isClosed() {
 			e.mu.Unlock()
 			return nil, errors.New("child manager closed")
+		}
+		if e.draining {
+			e.mu.Unlock()
+			return nil, fmt.Errorf("server %s: %w", e.cfg.Name, ErrServerDraining)
 		}
 		if e.state == StateRunning && e.client != nil {
 			e.activeCalls++
@@ -440,12 +569,18 @@ func (m *Manager) acquire(ctx context.Context, e *entry) (Client, error) {
 		client, startErr := m.startChild(ctx, e.cfg)
 
 		e.mu.Lock()
-		if startErr != nil || m.isClosed() {
+		// A retirement may have started while the child was spawning: never
+		// register (or leak) a client on an entry that is being drained.
+		if startErr != nil || m.isClosed() || e.draining {
 			if client != nil {
 				_ = client.Close()
 			}
 			if startErr == nil {
-				startErr = errors.New("child manager closed")
+				if e.draining {
+					startErr = ErrServerDraining
+				} else {
+					startErr = errors.New("child manager closed")
+				}
 			}
 			e.client = nil
 			e.state = StateFailed
@@ -496,6 +631,7 @@ func (m *Manager) release(e *entry, usedClient Client, err error) {
 		e.client = nil
 		toClose = usedClient
 	}
+	e.signalDrainedLocked()
 	e.mu.Unlock()
 
 	if toClose != nil {
@@ -507,7 +643,7 @@ func (m *Manager) release(e *entry, usedClient Client, err error) {
 
 func (m *Manager) stopIfIdle(e *entry) {
 	e.mu.Lock()
-	if e.state != StateRunning || e.activeCalls > 0 || e.client == nil {
+	if e.draining || e.state != StateRunning || e.activeCalls > 0 || e.client == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -521,29 +657,32 @@ func (m *Manager) stopIfIdle(e *entry) {
 }
 
 func (m *Manager) idleCandidates() []optimize.IdleCandidate {
-	out := make([]optimize.IdleCandidate, 0, len(m.servers))
-	for _, e := range m.servers {
+	entries := m.entries()
+	out := make([]optimize.IdleCandidate, 0, len(entries))
+	for _, e := range entries {
 		e.mu.Lock()
-		out = append(out, optimize.IdleCandidate{
-			Name:        e.cfg.Name,
-			LazyLoad:    e.cfg.IsLazyLoad(),
-			Running:     e.state == StateRunning,
-			ActiveCalls: e.activeCalls,
-			LastUsed:    e.lastUsed,
-		})
+		if !e.draining {
+			out = append(out, optimize.IdleCandidate{
+				Name:        e.cfg.Name,
+				LazyLoad:    e.cfg.IsLazyLoad(),
+				Running:     e.state == StateRunning,
+				ActiveCalls: e.activeCalls,
+				LastUsed:    e.lastUsed,
+			})
+		}
 		e.mu.Unlock()
 	}
 	return out
 }
 
 func (m *Manager) stopIdle(name string) {
-	e, ok := m.servers[name]
+	e, ok := m.lookup(name)
 	if !ok {
 		return
 	}
 
 	e.mu.Lock()
-	if e.state != StateRunning || !e.cfg.IsLazyLoad() || e.activeCalls > 0 || e.client == nil || e.lastUsed.IsZero() {
+	if e.draining || e.state != StateRunning || !e.cfg.IsLazyLoad() || e.activeCalls > 0 || e.client == nil || e.lastUsed.IsZero() {
 		e.mu.Unlock()
 		return
 	}
@@ -563,7 +702,7 @@ func (m *Manager) stopIdle(name string) {
 
 func (m *Manager) syncResourceMetrics() {
 	var running, idle int
-	for _, e := range m.servers {
+	for _, e := range m.entries() {
 		e.mu.Lock()
 		isRunning := e.state == StateRunning
 		e.mu.Unlock()
