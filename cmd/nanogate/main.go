@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/fiandev/nanogate/internal/cli"
 	"github.com/fiandev/nanogate/internal/config"
@@ -20,6 +21,9 @@ func main() {
 	cfgFlag := flag.String("config", "", "path to gateway config (default: ./nanogate.yaml, then configs/default.yaml)")
 	isVerbose := flag.Bool("verbose", false, "toggle verbose mode (true/false)")
 	quiet := flag.Bool("quiet", false, "suppress startup UI banner")
+	noReload := flag.Bool("no-reload", false, "disable hot-reload of config changes")
+	reloadInterval := flag.Duration("reload-interval", 500*time.Millisecond, "interval between config file checks (e.g. 500ms)")
+	reloadDebounce := flag.Duration("reload-debounce", 150*time.Millisecond, "debounce window for config reload events (e.g. 150ms)")
 
 	flag.Parse()
 	logger, cleanup := observability.NewConfigurableLogger("info")
@@ -47,7 +51,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	gw, err := gateway.New(cfg, logger.Logger)
+	var gw *gateway.Gateway
+	if *noReload {
+		gw, err = gateway.New(cfg, logger.Logger)
+	} else {
+		gw, err = gateway.NewWithOptions(cfg, logger.Logger, gateway.WithConfigWatch(cfgPath, *reloadInterval, *reloadDebounce))
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gateway init error:", err)
 		os.Exit(1)
