@@ -1,6 +1,5 @@
 gateway:
-  protocol: stdio # stdio | http
-  # listen: ":8080"          # http only
+  protocol: stdio
   # auth_token: "${GATEWAY_TOKEN}"
   optimization:
     idle_timeout_seconds: 300
@@ -9,20 +8,40 @@ mcp_servers:
   - name: local_filesystem
     protocol: stdio
     command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp", "./"]
     namespace_prefix: "fs_"
-
-  - name: public_memory_server
+  - name: memory_graph
     protocol: stdio
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-memory"]
-
-  - name: weather
+    namespace_prefix: "mem_"
+  - name: sequential_thinking
     protocol: stdio
     command: "npx"
-    args: ["-y", "@dangahagan/weather-mcp@latest"]
-
-  - name: browser
+    args: ["-y", "@modelcontextprotocol/server-sequential-thinking"]
+    namespace_prefix: "seq_"
+  - name: puppeteer_browser
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-puppeteer"]
+    namespace_prefix: "pup_"
+  - name: playwright_browser
     protocol: stdio
     command: "npx"
     args: ["-y", "@playwright/mcp@latest"]
+    namespace_prefix: "pw_"
+  - name: chrome_devtools
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "chrome-devtools-mcp@latest"]
+    namespace_prefix: "chrome_"
+  - name: context7_docs
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@upstash/context7-mcp"]
+    namespace_prefix: "docs_"
+  - name: mcp_everything
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-everything"]
+    namespace_prefix: "util_"
