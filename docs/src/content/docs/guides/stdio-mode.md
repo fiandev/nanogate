@@ -7,11 +7,11 @@ In `stdio` mode (the default), your LLM client spawns `nanogate` as a subprocess
 
 ## Configuration
 
-Set `northbound_protocol: stdio` (or omit it, as `stdio` is the default):
+Set `protocol: stdio` (or omit it, as `stdio` is the default):
 
 ```yaml
 gateway:
-  northbound_protocol: stdio
+  protocol: stdio
   optimization:
     idle_timeout_seconds: 300
 

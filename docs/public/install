@@ -15,6 +15,9 @@
 # Windows is not supported by this script — download the .exe from
 # https://github.com/fiandev/nanogate/releases
 
+# Termux on Android is supported — the installer picks the android build
+# (the linux build crashes there: Android blocks the faccessat2 syscall).
+
 set -eu
 
 REPO="fiandev/nanogate"
@@ -71,6 +74,20 @@ case "$ARCH" in
   *) die "unsupported architecture: $ARCH (x86_64 and arm64 only)" ;;
 esac
 
+# --- Termux / Android ------------------------------------------------------
+# On Termux, uname -s still reports Linux, but the linux binary crashes at
+# startup: Android's seccomp filter blocks the faccessat2 syscall that Go's
+# os/exec.LookPath uses (SIGSYS). Detect Android via uname -o or $PREFIX
+# and install the android build instead.
+if [ "$OS" = "linux" ]; then
+  case "$(uname -o 2>/dev/null || echo unknown)" in
+    Android) OS="android" ;;
+  esac
+  case "${PREFIX:-}" in
+    *com.termux*) OS="android" ;;
+  esac
+fi
+
 # --- Resolve version -------------------------------------------------------
 TMP_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMP_WORK"' EXIT INT TERM
@@ -91,8 +108,12 @@ FILE="nanogate_${VER}_${OS}_${ARCH}.tar.gz"
 URL="$RELEASE_BASE/$TAG/$FILE"
 
 info "installing NanoGate $TAG for $OS/$ARCH ..."
-download "$URL" "$TMP_WORK/$FILE" \
-  || die "download failed ($URL) — check that release $TAG exists: https://github.com/$REPO/releases"
+if ! download "$URL" "$TMP_WORK/$FILE"; then
+  if [ "$OS" = "android" ]; then
+    die "download failed ($URL) — release $TAG has no Android build yet; the android build ships with releases that include nanogate_${VER}_android_arm64.tar.gz — see https://github.com/$REPO/releases"
+  fi
+  die "download failed ($URL) — check that release $TAG exists: https://github.com/$REPO/releases"
+fi
 
 if [ "${NANOGATE_NO_VERIFY:-0}" != "1" ]; then
   download "$RELEASE_BASE/$TAG/checksums.txt" "$TMP_WORK/checksums.txt" \

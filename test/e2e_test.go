@@ -308,10 +308,10 @@ func TestE2ELazySpawnAndIdlePruning(t *testing.T) {
 
 	cfg := &config.Config{
 		Gateway: config.Gateway{
-			NorthboundProtocol: "http",
-			Listen:             freeAddr(t),
-			AuthToken:          "tok",
-			Optimization:       config.Optimization{IdleTimeoutSeconds: 1},
+			Protocol:     "http",
+			Listen:       freeAddr(t),
+			AuthToken:    "tok",
+			Optimization: config.Optimization{IdleTimeoutSeconds: 1},
 		},
 		MCPServers: []config.Server{
 			helperStdioServer("alpha", marker, ""),
@@ -386,9 +386,9 @@ func TestE2ECrashIsolationAndRespawn(t *testing.T) {
 
 	cfg := &config.Config{
 		Gateway: config.Gateway{
-			NorthboundProtocol: "http",
-			Listen:             freeAddr(t),
-			AuthToken:          "tok",
+			Protocol:  "http",
+			Listen:    freeAddr(t),
+			AuthToken: "tok",
 		},
 		MCPServers: []config.Server{
 			helperStdioServer("crashy", marker, crashFlag),
@@ -442,9 +442,9 @@ func TestE2EHTTPAuthCollisionNamespacingAndConcurrency(t *testing.T) {
 
 	cfg := &config.Config{
 		Gateway: config.Gateway{
-			NorthboundProtocol: "http",
-			Listen:             freeAddr(t),
-			AuthToken:          "super-secret",
+			Protocol:  "http",
+			Listen:    freeAddr(t),
+			AuthToken: "super-secret",
 		},
 		MCPServers: []config.Server{
 			helperStdioServer("stdiochild", marker, ""),
@@ -552,7 +552,7 @@ func TestE2EStdioNorthbound(t *testing.T) {
 
 	cfg := &config.Config{
 		Gateway: config.Gateway{
-			NorthboundProtocol: "stdio",
+			Protocol: "stdio",
 		},
 		MCPServers: []config.Server{
 			helperStdioServer("alpha", marker, ""),

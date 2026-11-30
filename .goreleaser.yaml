@@ -22,6 +22,20 @@ builds:
     flags:
       - -trimpath
 
+  - id: nanogate-android
+    binary: nanogate
+    main: ./cmd/nanogate
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - android
+    goarch:
+      - arm64
+    ldflags:
+      - -s -w
+    flags:
+      - -trimpath
+
 archives:
   - id: default
     # Contoh hasil: nanogate_0.1.0_linux_amd64.tar.gz
@@ -38,6 +52,8 @@ archives:
 
 nfpms:
   - id: nanogate
+    ids:
+      - nanogate
     package_name: nanogate
     # Satu .rpm per build Linux (x86_64 dan aarch64).
     formats:

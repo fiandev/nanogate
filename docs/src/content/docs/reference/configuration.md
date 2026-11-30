@@ -18,7 +18,7 @@ Before parsing YAML, NanoGate loads `.env` files (`<config-dir>/.env`, `./.env`,
 
 ```yaml
 gateway:
-  northbound_protocol: http        # stdio | http (default: stdio)
+  protocol: http        # stdio | http (default: stdio)
   listen: "127.0.0.1:8080"         # default: ":8080" when protocol is http
   auth_token: "${GATEWAY_TOKEN}"   # Bearer / X-API-Key token for HTTP mode
   optimization:
@@ -56,7 +56,7 @@ mcp_servers:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `northbound_protocol` | `"stdio" \| "http"` | `"stdio"` | Transport protocol exposed to the LLM client. |
+| `protocol` | `"stdio" \| "http"` | `"stdio"` | Transport protocol exposed to the LLM client. |
 | `listen` | `string` | `":8080"` (when `http`) | TCP address for the HTTP northbound server. |
 | `auth_token` | `string` | `""` (disabled) | Expected Bearer token or `X-API-Key` for HTTP northbound requests. |
 | `optimization.idle_timeout_seconds` | `int` | `300` | Seconds of inactivity before stopping a lazy-loaded child. Values `<= 0` default to `300`. |

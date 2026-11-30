@@ -32,7 +32,7 @@ curl -L -o nanogate.yaml https://raw.githubusercontent.com/fiandev/nanogate/mast
 
 ```yaml
 gateway:
-  northbound_protocol: stdio
+  protocol: stdio
   optimization:
     idle_timeout_seconds: 300
 
