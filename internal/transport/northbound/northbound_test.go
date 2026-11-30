@@ -882,6 +882,56 @@ func TestStdioNotificationOrdering(t *testing.T) {
 	waitHubSessions(t, hub, 0)
 }
 
+// TestStdioNotifyBoundedOnSlowWriter verifies that a writer wedged behind a
+// long-running response cannot hold Broadcast (and therefore a config reload)
+// indefinitely. The notification is dropped with an error within a bounded
+// time instead of blocking on the output lock forever.
+func TestStdioNotifyBoundedOnSlowWriter(t *testing.T) {
+	t.Parallel()
+
+	inR, inW := io.Pipe()
+	defer inW.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	// io.Discard lets the gated write finish as soon as it is released, so the
+	// test need not drain an output pipe.
+	gw := &gatedWriter{w: io.Discard, started: started, release: release}
+	hub := NewHub(testLogger())
+	srv := NewStdioServer(inR, gw, handlerFunc(func(_ context.Context, req mcp.Request, _ func(json.RawMessage) error) (mcp.Response, error) {
+		resp, _ := mcp.NewResponse(req.ID, "ok")
+		return *resp, nil
+	}), testLogger(), WithHub(hub))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+	waitHubSessions(t, hub, 1)
+
+	// Hold writeMu with a response whose Write blocks until we release it.
+	go func() { _, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n") }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("response write did not start")
+	}
+
+	n := mcp.Notification{JSONRPC: mcp.JSONRPCVersion, Method: "notifications/tools/list_changed"}
+	start := time.Now()
+	err := hub.Broadcast(n)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("Broadcast error = nil, want drop while response holds write lock")
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("Broadcast took %s with a wedged writer, want < 250ms", elapsed)
+	}
+}
+
 func TestSSESessionNotify(t *testing.T) {
 	t.Parallel()
 

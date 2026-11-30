@@ -23,8 +23,9 @@ type Handler interface {
 
 // Session is one active northbound connection that can receive server-initiated
 // notifications (for example after a config reload changes tool lists).
-// Notify must be non-blocking: implementations drop and report an error when
-// their outgoing queue is full instead of waiting for the client to catch up.
+// Notify must be bounded: on sustained contention (a full outgoing queue or a
+// busy output lock) implementations drop and report an error instead of waiting
+// for the client to catch up, so a reload is never stalled indefinitely.
 type Session interface {
 	ID() string
 	Notify(mcp.Notification) error

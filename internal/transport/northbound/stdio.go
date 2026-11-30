@@ -10,8 +10,10 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/fiandev/nanogate/internal/mcp"
 	"github.com/fiandev/nanogate/internal/observability"
@@ -33,8 +35,14 @@ type StdioServer struct {
 var stdioSessionSeq atomic.Uint64
 
 // errNotifyBusy is returned when a notification cannot get the output lock
-// without waiting for an in-flight response; the notification is dropped.
+// within notifyLockBudget while an in-flight response holds it; the
+// notification is dropped rather than stalling a config reload.
 var errNotifyBusy = errors.New("stdio writer busy")
+
+// notifyLockBudget bounds how long Notify retries to acquire writeMu before
+// giving up. It is kept below the Hub's notifyBudget so a persistently busy
+// writer surfaces a drop error before the Hub's own broadcast timeout fires.
+const notifyLockBudget = notifyBudget - 5*time.Millisecond
 
 // NewStdioServer creates a StdioServer. Nil r/w/logger default to os.Stdin, os.Stdout, and stderr slog.
 // Existing call sites without options keep working; WithHub enables broadcasts.
@@ -64,19 +72,30 @@ func (s *StdioServer) ID() string {
 	return s.id
 }
 
-// Notify implements Session. It takes the same writeMu used for responses,
-// but only if it is immediately available: a wedged writer must not stall a
-// config reload. writeLineLocked keeps each notification a single NDJSON line.
+// Notify implements Session. It takes the same writeMu used for responses so
+// notifications can never interleave with them, but only retries for a short
+// bounded budget: a transiently busy writer (e.g. a response just finishing)
+// should not spuriously drop a notification, while a wedged writer must not
+// stall a config reload. writeLineLocked keeps each notification a single
+// NDJSON line. There is deliberately no unbounded Lock on this path.
 func (s *StdioServer) Notify(n mcp.Notification) error {
 	b, err := json.Marshal(n)
 	if err != nil {
 		return fmt.Errorf("marshal notification: %w", err)
 	}
-	if !s.writeMu.TryLock() {
-		return errNotifyBusy
+	deadline := time.Now().Add(notifyLockBudget)
+	for {
+		if s.writeMu.TryLock() {
+			defer s.writeMu.Unlock()
+			return s.writeLineLocked(b)
+		}
+		if !time.Now().Before(deadline) {
+			return errNotifyBusy
+		}
+		// Yield so the response goroutine holding the lock can finish quickly;
+		// this is a brief retry, not a blocking wait.
+		runtime.Gosched()
 	}
-	defer s.writeMu.Unlock()
-	return s.writeLineLocked(b)
 }
 
 type readLine struct {
