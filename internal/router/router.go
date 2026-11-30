@@ -69,9 +69,9 @@ func (r *Router) Handle(ctx context.Context, req mcp.Request, emit func(json.Raw
 		return r.respond(req.ID, mcp.InitializeResult{
 			ProtocolVersion: params.ProtocolVersion,
 			Capabilities: mcp.ServerCapabilities{
-				Tools:     &mcp.ToolsCapability{},
-				Resources: &mcp.ResourcesCapability{},
-				Prompts:   &mcp.PromptsCapability{},
+				Tools:     &mcp.ToolsCapability{ListChanged: true},
+				Resources: &mcp.ResourcesCapability{ListChanged: true},
+				Prompts:   &mcp.PromptsCapability{ListChanged: true},
 			},
 			ServerInfo: mcp.Implementation{
 				Name:    "nanogate",
