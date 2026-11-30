@@ -2,9 +2,9 @@
 
 **One MCP endpoint for all your MCP servers, with a tiny RAM footprint.**
 
-NanoGate is a lightweight Model Context Protocol (MCP) Gateway written in Go. It sits between your LLM client (Claude Desktop, Cursor, custom orchestrators) and any number of downstream `stdio` or HTTP/SSE MCP servers, exposing them as a single unified MCP connection.
+![nanogate](./docs/public/assets/thumb_nanogate.jpg)
 
-Instead of keeping dozens of idle Node.js or Python MCP processes resident in memory, NanoGate probes and caches their capabilities at startup, stops lazy `stdio` children immediately, spawns them on demand when a tool is called, and prunes them again after an idle timeout.
+NanoGate is a lightweight Model Context Protocol (MCP) Gateway written in Go. It sits between your LLM client (Claude Desktop, Cursor, custom orchestrators) and any number of downstream `stdio` or HTTP/SSE MCP servers, exposing them as a single unified MCP connection.
 
 ## Key Features
 
