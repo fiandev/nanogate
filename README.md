@@ -35,7 +35,7 @@ Copy `configs/default.yaml.example` to `nanogate.yaml` (gitignored) and customiz
 
 ```yaml
 gateway:
-  northbound_protocol: stdio
+  protocol: stdio
   optimization:
     idle_timeout_seconds: 300
 

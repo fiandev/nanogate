@@ -40,10 +40,10 @@ func TestRenderStartup_HTTP(t *testing.T) {
 			var buf bytes.Buffer
 			cfg := &config.Config{
 				Gateway: config.Gateway{
-					NorthboundProtocol: "http",
-					Listen:             tc.listen,
-					AuthToken:          tc.authToken,
-					Optimization:       config.Optimization{IdleTimeoutSeconds: 120},
+					Protocol:     "http",
+					Listen:       tc.listen,
+					AuthToken:    tc.authToken,
+					Optimization: config.Optimization{IdleTimeoutSeconds: 120},
 				},
 			}
 			RenderStartup(&buf, StartupInfo{
@@ -80,8 +80,8 @@ func TestRenderStartup_Stdio(t *testing.T) {
 	var buf bytes.Buffer
 	cfg := &config.Config{
 		Gateway: config.Gateway{
-			NorthboundProtocol: "stdio",
-			Optimization:       config.Optimization{IdleTimeoutSeconds: 0},
+			Protocol:     "stdio",
+			Optimization: config.Optimization{IdleTimeoutSeconds: 0},
 		},
 	}
 
@@ -133,7 +133,7 @@ func TestRenderStartup_Stdio(t *testing.T) {
 func TestRenderStartup_FailedServers(t *testing.T) {
 	var buf bytes.Buffer
 	cfg := &config.Config{
-		Gateway: config.Gateway{NorthboundProtocol: "stdio"},
+		Gateway: config.Gateway{Protocol: "stdio"},
 	}
 
 	RenderStartup(&buf, StartupInfo{

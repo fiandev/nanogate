@@ -1,5 +1,5 @@
 gateway:
-  northbound_protocol: stdio # stdio | http
+  protocol: stdio # stdio | http
   # listen: ":8080"          # http only
   # auth_token: "${GATEWAY_TOKEN}"
   optimization:

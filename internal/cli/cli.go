@@ -39,7 +39,7 @@ func RenderStartup(w io.Writer, info StartupInfo) {
 		return
 	}
 
-	proto := info.Config.Gateway.NorthboundProtocol
+	proto := info.Config.Gateway.Protocol
 	if proto == "" {
 		proto = "stdio"
 	}

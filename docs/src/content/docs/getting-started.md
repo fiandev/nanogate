@@ -29,7 +29,7 @@ Create a `nanogate.yaml` file (or copy `configs/default.yaml.example` from the r
 
 ```yaml
 gateway:
-  northbound_protocol: stdio
+  protocol: stdio
   optimization:
     idle_timeout_seconds: 300
 
