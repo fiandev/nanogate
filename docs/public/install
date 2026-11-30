@@ -139,6 +139,21 @@ tar -xzf "$TMP_WORK/$FILE" -C "$TMP_WORK" nanogate
 chmod +x "$TMP_WORK/nanogate"
 mv "$TMP_WORK/nanogate" "$BIN_DIR/nanogate"
 
+# Ship a default config: the release tarball bundles nanogate.yaml.example.
+# Copy it to ./nanogate.yaml (the first place the gateway looks) unless the
+# user already has one -- never overwrite an existing config.
+if [ -f ./nanogate.yaml ]; then
+  info "existing ./nanogate.yaml kept"
+elif tar -xzf "$TMP_WORK/$FILE" -C "$TMP_WORK" nanogate.yaml.example 2>/dev/null; then
+  if cp "$TMP_WORK/nanogate.yaml.example" ./nanogate.yaml 2>/dev/null; then
+    info "installed default config ./nanogate.yaml (edit it to add your servers)"
+  else
+    info "note: could not write ./nanogate.yaml -- copy nanogate.yaml.example from the release tarball manually"
+  fi
+else
+  info "note: this release has no bundled config example -- create nanogate.yaml (see https://nanogate.fiandev.com/getting-started/)"
+fi
+
 "$BIN_DIR/nanogate" --help >/dev/null 2>&1 \
   || die "installed binary failed to run — try downloading manually from https://github.com/$REPO/releases"
 
@@ -147,4 +162,4 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) info "note: $BIN_DIR is not in your PATH — add it with: export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
-info "next: create nanogate.yaml (see https://nanogate.fiandev.com/getting-started/) then run: nanogate -config nanogate.yaml"
+info "next: run: nanogate (it reads ./nanogate.yaml; see https://nanogate.fiandev.com/getting-started/)"
