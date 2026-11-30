@@ -68,6 +68,7 @@ export default defineConfig({
           items: [
             { slug: 'reference/configuration' },
             { slug: 'reference/cli' },
+            { slug: 'reference/environment-and-logs' },
           ],
         },
         { slug: 'roadmap' },

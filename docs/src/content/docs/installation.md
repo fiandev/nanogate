@@ -1,15 +1,38 @@
 ---
-title: Installation
-description: Requirements, building from source, Make targets, and environment setup.
+title: Installation Quide
+description: Requirements, building from source, and Make targets.
 ---
+
+NanoGate offers a wide range of installation methods; choose the one that suits the device you are using.
 
 ## Requirements
 
-- **Go**: `1.27.1` or newer (see `go.mod`)
-- **Make**: optional, for convenience targets in `Makefile`
+- **Prebuilt binaries / install script**: no runtime dependencies required
+- **`npx` / `npm`**: Node.js `18` or newer
+- **Building from source**: Go `1.27.1` or newer (see `go.mod`) and optional `Make`
 - **Child server runtimes**: whatever your configured `stdio` MCP servers require (for example Node.js/`npx`, `uvx`, `python3`, or Docker)
 
-## Quick install (Linux and macOS)
+## Quick install
+
+### npx quick start
+
+Run NanoGate directly with `npx` without a global install:
+
+```sh
+npx -y @fiandev/nanogate --help
+npx -y @fiandev/nanogate -config nanogate.yaml
+```
+
+Or install the `nanogate` CLI globally:
+
+```sh
+npm install -g @fiandev/nanogate
+nanogate --help
+```
+
+On install or first run, `@fiandev/nanogate` downloads the matching prebuilt binary from the GitHub Release for that version and verifies its SHA-256 checksum against `checksums.txt`. Supported platforms: Linux, macOS, and Windows (`x64`/`amd64` and `arm64`).
+
+### quick installer (Linux and macOS)
 
 ```sh
 curl -fsSL https://nanogate.fiandev.com/install | sh
@@ -24,9 +47,18 @@ curl -fsSL https://nanogate.fiandev.com/install | NANOGATE_VERSION=0.1.0 sh
 curl -fsSL https://nanogate.fiandev.com/install | NANOGATE_BIN_DIR=~/.local/bin sh
 ```
 
-Windows users: download the `.exe` from the [GitHub Releases page](https://github.com/fiandev/nanogate/releases).
+### Other distributions (Windows, RPM, Android, archives)
 
-## Build from source
+Every tagged release on the [GitHub Releases page](https://github.com/fiandev/nanogate/releases) includes `checksums.txt` (SHA-256) and the following assets:
+
+- **Windows (`amd64`, `arm64`)**: standalone `nanogate-<version>-windows-<arch>.exe` executables and `.zip` archives
+- **RPM (`x86_64`, `aarch64`)**: `.rpm` packages for Fedora, RHEL, and openSUSE
+- **Linux (`amd64`, `arm64`) & macOS (`amd64`, `arm64`)**: `.tar.gz` archives
+- **Android (`arm64`)**: `nanogate_<version>_android_arm64.tar.gz`
+
+## Manual installation
+
+### Build from source
 
 ```sh
 git clone https://github.com/fiandev/nanogate
@@ -37,10 +69,10 @@ make build
 `make build` runs `go build -o bin/nanogate ./cmd/nanogate`. You can also install directly into your `$GOBIN`:
 
 ```sh
-go install ./cmd/nanogate
+go install github.com/fiandev/nanogate/cmd/nanogate@latest
 ```
 
-## Makefile targets
+### Makefile targets
 
 | Target | Command | Description |
 | --- | --- | --- |
@@ -52,18 +84,4 @@ go install ./cmd/nanogate
 | `make tidy` | `go mod tidy` | Sync `go.mod` and `go.sum` |
 | `make clean` | `rm -rf bin` | Remove compiled binaries |
 
-## Environment files (`.env`)
-
-NanoGate automatically loads `.env` files before reading `nanogate.yaml` and expands `${VAR}` references inside the YAML config.
-
-Files are checked in this order (existing environment variables already set in your shell always take precedence):
-
-1. `<config-dir>/.env` (next to the active config file)
-2. `./.env` (current working directory)
-3. `~/.nanogate/.env` (global user config directory)
-
-See [Security](/guides/security/) for secret management best practices and child environment isolation details.
-
-## Logs directory
-
-When `-verbose` is enabled, NanoGate writes structured JSON logs to `stderr` **and** appends them to `~/.nanogate/logs/app.log` (creating `~/.nanogate/logs/` automatically if your home directory is writable).
+For `.env` file loading and log output locations, see [Environment files & logs](/reference/environment-and-logs/).
