@@ -3,7 +3,7 @@ title: Configuration
 description: Complete nanogate.yaml schema, defaults, validation rules, and environment expansion.
 ---
 
-NanoGate is configured with a single YAML file (commonly `nanogate.yaml`).
+NanoGate is configured with a single YAML file `nanogate.yaml`.
 
 ## Config File Resolution
 

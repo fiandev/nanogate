@@ -59,6 +59,7 @@ export default defineConfig({
             { slug: 'guides/stdio-mode' },
             { slug: 'guides/http-mode' },
             { slug: 'guides/adding-servers' },
+            { slug: 'guides/environments' },
             { slug: 'guides/security' },
             { slug: 'guides/troubleshooting' },
           ],
@@ -68,7 +69,7 @@ export default defineConfig({
           items: [
             { slug: 'reference/configuration' },
             { slug: 'reference/cli' },
-            { slug: 'reference/environment-and-logs' },
+            { slug: 'reference/logs' },
           ],
         },
         { slug: 'roadmap' },

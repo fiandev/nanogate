@@ -5,7 +5,7 @@ description: Authentication, secret management, and child process environment is
 
 NanoGate is designed to safely bridge local developer tools and remote APIs without leaking credentials across child processes or exposing unauthenticated HTTP endpoints.
 
-## 1. Northbound HTTP Authentication
+### 1. HTTP Authentication
 
 When `gateway.protocol` is `http`, protect the gateway by setting `gateway.auth_token`:
 
@@ -25,35 +25,6 @@ gateway:
 NanoGate serves plain HTTP. When exposing `http` mode beyond `127.0.0.1`, place it behind a TLS-terminating reverse proxy (Caddy, Nginx, Traefik) or private tunnel.
 :::
 
-## 2. Secret Management (`.env` and `${ENV}`)
-
-Never hardcode tokens in `nanogate.yaml`. Reference environment variables using `${VAR}` syntax:
-
-```yaml
-gateway:
-  auth_token: "${GATEWAY_TOKEN}"
-```
-
-NanoGate loads `.env` files automatically at startup in this order:
-1. `<config-dir>/.env`
-2. `./.env`
-3. `~/.nanogate/.env`
-
-Variables already set in your process environment take precedence over `.env` files. Both `nanogate.yaml` and `.env*` (except `.env.example`) are listed in `.gitignore`.
-
-## 3. Child Process Environment Isolation
-
-When NanoGate spawns a `stdio` child process, **it does not forward your entire shell environment**. This prevents a third-party MCP server from reading `GATEWAY_TOKEN`, cloud credentials, or tokens belonging to other MCP servers.
-
-Only a curated allowlist of system/desktop variables is inherited automatically:
-- `PATH`, `HOME`, `TMPDIR`, `USER`, `LANG`, `LC_ALL`
-- `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`
-- `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`
-- `XDG_RUNTIME_DIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`
-- `PLAYWRIGHT_BROWSERS_PATH`
-
-Any secret a specific `stdio` server needs must be explicitly granted in that server's `env:` block:
-
 ```yaml
   - name: github
     protocol: stdio
@@ -63,7 +34,45 @@ Any secret a specific `stdio` server needs must be explicitly granted in that se
       GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"
 ```
 
-## 4. Logging & Redaction
+### 2. Logging & Redaction
 
 - NanoGate never logs `gateway.auth_token`, child `auth_token`, `headers`, or `cookies`.
 - In `stdio` mode, all logs and startup banners are written to `stderr` (and `~/.nanogate/logs/app.log` when `-verbose` is set), never `stdout`.
+
+See [Logs](/reference/logs/) for more details about logs.
+
+### 3. Child Process Environment Isolation
+
+When NanoGate spawns a `stdio` child process, **it does not forward your entire shell environment**. This prevents a third-party MCP server from reading `GATEWAY_TOKEN`, cloud credentials, or tokens belonging to other MCP servers.
+
+```mermaid
+flowchart LR
+    subgraph Host["Host / Shell Environment"]
+        Allow["Allowlisted System Vars<br/>(PATH, HOME, TMPDIR, DISPLAY, ...)"]
+        Secrets["Other Host Secrets<br/>(GATEWAY_TOKEN, AWS_*, other tokens)"]
+    end
+
+    subgraph Config["nanogate.yaml (per-server env:)"]
+        Explicit["Explicit Server Env<br/>(e.g. GITHUB_PERSONAL_ACCESS_TOKEN)"]
+    end
+
+    Filter["NanoGate Child Env Builder"]
+
+    subgraph Child["Isolated stdio Child Process"]
+        ChildEnv["Child Process Env<br/>Allowlisted Vars + Explicit Server Env"]
+    end
+
+    Allow -->|"forwarded"| Filter
+    Secrets -.->|"blocked"| Filter
+    Explicit -->|"injected"| Filter
+    Filter --> ChildEnv
+```
+
+Only a curated allowlist of system/desktop variables is inherited automatically:
+- `PATH`, `HOME`, `TMPDIR`, `USER`, `LANG`, `LC_ALL`
+- `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`
+- `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`
+- `XDG_RUNTIME_DIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`
+- `PLAYWRIGHT_BROWSERS_PATH`
+
+Any secret a specific `stdio` server needs must be explicitly granted in that server's `env:` block.

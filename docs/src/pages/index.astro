@@ -1,4 +1,7 @@
 ---
+import { getLatestReleaseFromUrl } from "../lib/github";
+import { repository } from "../../package.json" with { type: "json" };
+
 const servers = [
   { name: 'filesystem', tag: 'stdio' },
   { name: 'memory', tag: 'stdio' },
@@ -84,6 +87,10 @@ const steps = [
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const link = (p: string) => `${base}${p}`;
+const version = await getLatestReleaseFromUrl(repository, process.env.GITHUB_TOKEN)
+  .then((release) => release.tag_name.replace(/^v/, ""))
+  .catch(() => "dev");
+
 ---
 
 <!doctype html>
@@ -146,9 +153,9 @@ const link = (p: string) => `${base}${p}`;
       <!-- HERO -->
       <section class="hero">
         <div class="hero-copy">
-          <a class="pill reveal" href={link('/roadmap/')}>
+          <a class="pill reveal" href={link('/installation/')}>
             <span class="pill-dot"></span>
-            MCP Gateway in Go
+            v{version} Release
             <span class="pill-arrow">→</span>
           </a>
           <h1 class="reveal" style="--d:80ms">

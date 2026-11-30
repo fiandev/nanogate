@@ -87,15 +87,18 @@ const renderMermaid = async () => {
     container.style.margin = '1.5rem 0';
     container.dataset.mermaidSrc = src;
     container.textContent = src;
-    const wrapper = pre.closest('.expressive-code') || pre;
-    wrapper.replaceWith(container);
+    const wrapper = pre.closest('.expressive-code');
+    if (wrapper) {
+      wrapper.after(container);
+      (pre.closest('figure') || pre).remove();
+    } else {
+      pre.replaceWith(container);
+    }
   });
 
   const draw = async () => {
     const diagrams = document.querySelectorAll('.mermaid[data-mermaid-src]');
     if (diagrams.length === 0) return;
-    const theme = document.documentElement.dataset.theme === 'light' ? 'default' : 'dark';
-    mermaid.initialize({ startOnLoad: false, theme });
     const isLight = document.documentElement.dataset.theme === 'light';
     mermaid.initialize({
       startOnLoad: false,
@@ -107,6 +110,15 @@ const renderMermaid = async () => {
       el.textContent = el.dataset.mermaidSrc;
     });
     await mermaid.run({ nodes: diagrams });
+    diagrams.forEach((el) => {
+      const svg = el.querySelector('svg');
+      if (svg) {
+        svg.style.display = 'block';
+        svg.style.margin = '0 auto';
+        svg.style.maxWidth = '100%';
+        svg.style.height = 'auto';
+      }
+    });
   };
 
   await draw();
