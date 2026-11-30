@@ -28,12 +28,48 @@ type sseSession struct {
 	done chan struct{}
 }
 
+var (
+	// errNotifyFull is returned when the session's notification queue is full.
+	errNotifyFull = errors.New("notification queue full")
+	// errSessionClosed is returned for sessions whose stream has ended.
+	errSessionClosed = errors.New("session closed")
+)
+
+// ID implements Session.
+func (s *sseSession) ID() string {
+	return s.id
+}
+
+// Notify implements Session. It never waits for the SSE writer: a full queue
+// or a closed stream drops the notification with an error instead.
+func (s *sseSession) Notify(n mcp.Notification) error {
+	select {
+	case <-s.done:
+		return errSessionClosed
+	default:
+	}
+
+	b, err := json.Marshal(n)
+	if err != nil {
+		return fmt.Errorf("marshal notification: %w", err)
+	}
+	select {
+	case <-s.done:
+		return errSessionClosed
+	case s.ch <- b:
+		return nil
+	default:
+		return errNotifyFull
+	}
+}
+
 // HTTPServer serves MCP over Streamable HTTP (POST /mcp) and legacy HTTP+SSE (GET /sse, POST /message).
 type HTTPServer struct {
 	addr    string
 	token   string
 	handler Handler
 	logger  *slog.Logger
+	hub     *Hub
 
 	mu           sync.RWMutex
 	sessions     map[string]*sseSession
@@ -42,16 +78,19 @@ type HTTPServer struct {
 	wg           sync.WaitGroup
 }
 
-// NewHTTPServer creates an HTTPServer.
-func NewHTTPServer(addr, token string, handler Handler, logger *slog.Logger) *HTTPServer {
+// NewHTTPServer creates an HTTPServer. Existing call sites without options
+// keep working; WithHub enables broadcasts to active SSE sessions.
+func NewHTTPServer(addr, token string, handler Handler, logger *slog.Logger, opts ...Option) *HTTPServer {
 	if logger == nil {
 		logger = observability.NewLogger("info")
 	}
+	cfg := applyOptions(opts...)
 	return &HTTPServer{
 		addr:       addr,
 		token:      token,
 		handler:    handler,
 		logger:     logger,
+		hub:        cfg.hub,
 		sessions:   make(map[string]*sseSession),
 		shutdownCh: make(chan struct{}),
 	}
@@ -209,11 +248,17 @@ func (s *HTTPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		done: make(chan struct{}),
 	}
 
+	// Register before the endpoint event is sent so a reload racing with
+	// connection setup can still reach this session.
+	unregister := s.hub.Register(sess)
+
 	s.mu.Lock()
 	s.sessions[id] = sess
 	s.mu.Unlock()
 
+	// Runs on client disconnect, stream write failure and server shutdown.
 	defer func() {
+		unregister()
 		s.mu.Lock()
 		delete(s.sessions, id)
 		s.mu.Unlock()

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -600,6 +601,464 @@ func TestHTTPServerLegacySSE(t *testing.T) {
 	}
 	if !strings.Contains(dataLines[1], `"result":"sse-ok"`) {
 		t.Fatalf("unexpected second SSE event: %s", dataLines[1])
+	}
+}
+
+// testSession is a configurable Session for hub tests.
+type testSession struct {
+	id     string
+	notify func(mcp.Notification) error
+}
+
+func (s *testSession) ID() string                      { return s.id }
+func (s *testSession) Notify(n mcp.Notification) error { return s.notify(n) }
+
+func waitHubSessions(t *testing.T, hub *Hub, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		hub.mu.RLock()
+		got := len(hub.sessions)
+		hub.mu.RUnlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("hub sessions = %d, want %d", got, want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestHubBroadcast(t *testing.T) {
+	t.Parallel()
+
+	block := make(chan struct{})
+	defer close(block)
+
+	tests := []struct {
+		name          string
+		behaviors     map[string]string // id -> "record" | "closed" | "slow"
+		unregister    []string
+		wantErr       bool
+		wantDelivered []string
+		wantFast      bool
+	}{
+		{
+			name:          "two sessions both receive broadcast",
+			behaviors:     map[string]string{"a": "record", "b": "record"},
+			wantDelivered: []string{"a", "b"},
+		},
+		{
+			name:          "unregistered session receives nothing",
+			behaviors:     map[string]string{"a": "record", "b": "record"},
+			unregister:    []string{"a"},
+			wantDelivered: []string{"b"},
+		},
+		{
+			name:          "closed session does not block healthy session",
+			behaviors:     map[string]string{"closed": "closed", "ok": "record"},
+			wantErr:       true,
+			wantDelivered: []string{"ok"},
+			wantFast:      true,
+		},
+		{
+			name:          "slow session does not block healthy session",
+			behaviors:     map[string]string{"slow": "slow", "ok": "record"},
+			wantErr:       true,
+			wantDelivered: []string{"ok"},
+			wantFast:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := NewHub(testLogger())
+
+			var mu sync.Mutex
+			delivered := map[string]mcp.Notification{}
+			unregister := map[string]func(){}
+			for id, behavior := range tc.behaviors {
+				notify := func(mcp.Notification) error { return nil }
+				switch behavior {
+				case "record":
+					notify = func(n mcp.Notification) error {
+						mu.Lock()
+						delivered[id] = n
+						mu.Unlock()
+						return nil
+					}
+				case "closed":
+					notify = func(mcp.Notification) error { return errSessionClosed }
+				case "slow":
+					notify = func(mcp.Notification) error {
+						<-block
+						return nil
+					}
+				}
+				unregister[id] = hub.Register(&testSession{id: id, notify: notify})
+			}
+			for _, id := range tc.unregister {
+				unregister[id]()
+				unregister[id]() // idempotent
+			}
+
+			// Empty JSONRPC must be filled in for every recipient.
+			n := mcp.Notification{Method: "notifications/tools/list_changed"}
+			start := time.Now()
+			err := hub.Broadcast(n)
+			elapsed := time.Since(start)
+
+			if tc.wantErr && err == nil {
+				t.Fatal("Broadcast error = nil, want non-nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Broadcast error = %v, want nil", err)
+			}
+			if tc.wantFast && elapsed > 150*time.Millisecond {
+				t.Fatalf("Broadcast took %s, want < 150ms", elapsed)
+			}
+
+			mu.Lock()
+			got := make(map[string]mcp.Notification, len(delivered))
+			for id, n := range delivered {
+				got[id] = n
+			}
+			mu.Unlock()
+			if len(got) != len(tc.wantDelivered) {
+				t.Fatalf("delivered to %d sessions, want %d", len(got), len(tc.wantDelivered))
+			}
+			for _, id := range tc.wantDelivered {
+				n, ok := got[id]
+				if !ok {
+					t.Fatalf("session %s did not receive notification", id)
+				}
+				if n.JSONRPC != mcp.JSONRPCVersion || n.Method != "notifications/tools/list_changed" {
+					t.Fatalf("session %s got %+v", id, n)
+				}
+			}
+		})
+	}
+}
+
+func TestHubConcurrentRegisterBroadcast(t *testing.T) {
+	t.Parallel()
+
+	hub := NewHub(testLogger())
+	n := mcp.Notification{JSONRPC: mcp.JSONRPCVersion, Method: "notifications/prompts/list_changed"}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("session-%d", i)
+			unregister := hub.Register(&testSession{id: id, notify: func(mcp.Notification) error { return nil }})
+			time.Sleep(time.Millisecond)
+			unregister()
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				_ = hub.Broadcast(n)
+			}
+		}()
+	}
+	wg.Wait()
+	waitHubSessions(t, hub, 0)
+}
+
+// gatedWriter blocks its first Write so a response holds the stdio output
+// lock while a broadcast is attempted.
+type gatedWriter struct {
+	w       io.Writer
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (gw *gatedWriter) Write(p []byte) (int, error) {
+	gw.once.Do(func() {
+		close(gw.started)
+		<-gw.release
+	})
+	return gw.w.Write(p)
+}
+
+func readOutputLine(t *testing.T, lines <-chan string) string {
+	t.Helper()
+	select {
+	case line, ok := <-lines:
+		if !ok {
+			t.Fatal("output stream closed")
+		}
+		return line
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stdio output line")
+		return ""
+	}
+}
+
+func TestStdioNotificationOrdering(t *testing.T) {
+	t.Parallel()
+
+	inR, inW := io.Pipe()
+	defer inW.Close()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	gw := &gatedWriter{w: pw, started: started, release: release}
+	hub := NewHub(testLogger())
+	srv := NewStdioServer(inR, gw, handlerFunc(func(_ context.Context, req mcp.Request, _ func(json.RawMessage) error) (mcp.Response, error) {
+		resp, _ := mcp.NewResponse(req.ID, "ok")
+		return *resp, nil
+	}), testLogger(), WithHub(hub))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	waitHubSessions(t, hub, 1)
+
+	go func() { _, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n") }()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("response write did not start")
+	}
+
+	lines := make(chan string, 4)
+	go func() {
+		scanner := bufio.NewScanner(pr)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+		close(lines)
+	}()
+
+	n := mcp.Notification{JSONRPC: mcp.JSONRPCVersion, Method: "notifications/tools/list_changed"}
+	if err := hub.Broadcast(n); err == nil {
+		t.Fatal("Broadcast error = nil, want drop while response holds write lock")
+	}
+
+	unblock()
+	// The in-flight response completes first and remains a single NDJSON line.
+	var resp mcp.Response
+	if err := json.Unmarshal([]byte(readOutputLine(t, lines)), &resp); err != nil {
+		t.Fatalf("first line is not a response: %v", err)
+	}
+	if string(resp.ID) != "1" || resp.Error != nil {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	// Once the writer is free, the notification is delivered after the response.
+	if err := hub.Broadcast(n); err != nil {
+		t.Fatalf("second Broadcast error = %v", err)
+	}
+	var got mcp.Notification
+	if err := json.Unmarshal([]byte(readOutputLine(t, lines)), &got); err != nil {
+		t.Fatalf("second line is not a notification: %v", err)
+	}
+	if got.JSONRPC != n.JSONRPC || got.Method != n.Method {
+		t.Fatalf("unexpected notification: %+v", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("StdioServer.Run did not exit")
+	}
+	waitHubSessions(t, hub, 0)
+}
+
+func TestSSESessionNotify(t *testing.T) {
+	t.Parallel()
+
+	n := mcp.Notification{JSONRPC: mcp.JSONRPCVersion, Method: "notifications/resources/list_changed"}
+	tests := []struct {
+		name      string
+		prefill   int
+		closeDone bool
+		wantErr   error
+	}{
+		{name: "queues notification", wantErr: nil},
+		{name: "full queue drops", prefill: 1, wantErr: errNotifyFull},
+		{name: "closed session drops", closeDone: true, wantErr: errSessionClosed},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := &sseSession{id: "s", ch: make(chan []byte, 1), done: make(chan struct{})}
+			for i := 0; i < tc.prefill; i++ {
+				sess.ch <- []byte("existing")
+			}
+			if tc.closeDone {
+				close(sess.done)
+			}
+
+			start := time.Now()
+			err := sess.Notify(n)
+			if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+				t.Fatalf("Notify blocked for %s", elapsed)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Notify error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil {
+				var got mcp.Notification
+				if err := json.Unmarshal(<-sess.ch, &got); err != nil {
+					t.Fatalf("invalid queued notification: %v", err)
+				}
+				if got.Method != n.Method {
+					t.Fatalf("got method %q, want %q", got.Method, n.Method)
+				}
+			}
+		})
+	}
+}
+
+type sseStream struct {
+	res *http.Response
+	br  *bufio.Reader
+}
+
+func waitListener(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("listener %s did not start", addr)
+}
+
+func readSSEData(t *testing.T, br *bufio.Reader) string {
+	t.Helper()
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read sse data: %v", err)
+		}
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "data: ") {
+			return strings.TrimPrefix(line, "data: ")
+		}
+	}
+}
+
+func openSSE(t *testing.T, baseURL, token string, ctx context.Context) *sseStream {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/sse", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = res.Body.Close() })
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sse status = %d, want 200", res.StatusCode)
+	}
+	br := bufio.NewReader(res.Body)
+	readSSEData(t, br) // endpoint event
+	return &sseStream{res: res, br: br}
+}
+
+func TestHubSSESessionLifecycle(t *testing.T) {
+	t.Parallel()
+
+	const token = "tok"
+	n := mcp.Notification{JSONRPC: mcp.JSONRPCVersion, Method: "notifications/tools/list_changed"}
+	tests := []struct {
+		name           string
+		shutdownServer bool
+	}{
+		{name: "unregisters on client disconnect"},
+		{name: "unregisters on server shutdown", shutdownServer: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := NewHub(testLogger())
+			handler := handlerFunc(func(_ context.Context, req mcp.Request, _ func(json.RawMessage) error) (mcp.Response, error) {
+				resp, _ := mcp.NewResponse(req.ID, "ok")
+				return *resp, nil
+			})
+
+			baseURL := ""
+			var srv *HTTPServer
+			runErr := make(chan error, 1)
+			var cancelRun context.CancelFunc
+			if tc.shutdownServer {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				addr := ln.Addr().String()
+				_ = ln.Close()
+				srv = NewHTTPServer(addr, token, handler, testLogger(), WithHub(hub))
+				runCtx, cancel := context.WithCancel(context.Background())
+				cancelRun = cancel
+				defer cancel()
+				go func() { runErr <- srv.Run(runCtx) }()
+				baseURL = "http://" + addr
+				waitListener(t, addr)
+			} else {
+				srv = NewHTTPServer(":0", token, handler, testLogger(), WithHub(hub))
+				ts := httptest.NewServer(srv.Handler())
+				defer ts.Close()
+				baseURL = ts.URL
+			}
+
+			clientCtx, cancelClient := context.WithCancel(context.Background())
+			defer cancelClient()
+			stream := openSSE(t, baseURL, token, clientCtx)
+			waitHubSessions(t, hub, 1)
+
+			if err := hub.Broadcast(n); err != nil {
+				t.Fatalf("Broadcast error = %v", err)
+			}
+			var got mcp.Notification
+			if err := json.Unmarshal([]byte(readSSEData(t, stream.br)), &got); err != nil {
+				t.Fatalf("invalid broadcast notification: %v", err)
+			}
+			if got.Method != n.Method {
+				t.Fatalf("got method %q, want %q", got.Method, n.Method)
+			}
+
+			if tc.shutdownServer {
+				cancelRun()
+				select {
+				case err := <-runErr:
+					if err != nil {
+						t.Fatalf("Run error: %v", err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("HTTPServer.Run did not shut down")
+				}
+			} else {
+				cancelClient()
+				_ = stream.res.Body.Close()
+			}
+			waitHubSessions(t, hub, 0)
+		})
 	}
 }
 
