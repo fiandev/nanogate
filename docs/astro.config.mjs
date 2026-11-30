@@ -15,10 +15,72 @@ export default defineConfig({
     starlight({
       title: name,
       description: 'A lightweight MCP Gateway that multiplexes many MCP servers behind one endpoint.',
+      favicon: '/assets/favicon-32x32.png', // Opsional: menimpa favicon SVG default Starlight
       head: [
         {
           tag: 'script',
           attrs: { type: 'module', src: '/mermaid.js' },
+        },
+        // Favicon & Manifest
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'apple-touch-icon',
+            sizes: '180x180',
+            href: '/assets/apple-touch-icon.png',
+          },
+        },
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'icon',
+            type: 'image/png',
+            sizes: '32x32',
+            href: '/assets/favicon-32x32.png',
+          },
+        },
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'icon',
+            type: 'image/png',
+            sizes: '16x16',
+            href: '/assets/favicon-16x16.png',
+          },
+        },
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'manifest',
+            href: '/site.webmanifest',
+          },
+        },
+        {
+          tag: 'script',
+          attrs: { type: 'module', src: '/mermaid.js' },
+        },
+        // Open Graph Image
+        {
+          tag: 'meta',
+          attrs: {
+            property: 'og:image',
+            content: '/assets/thumb_nanogate.jpg', // Ganti dengan URL gambar Anda
+          },
+        },
+        // Opsional: Twitter / X Card agar preview gambar tampil besar
+        {
+          tag: 'meta',
+          attrs: {
+            name: 'twitter:card',
+            content: 'summary_large_image',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            name: 'twitter:image',
+            content: '/assets/thumb_nanogate.jpg', // Ganti dengan URL gambar Anda
+          },
         },
       ],
       social: [
