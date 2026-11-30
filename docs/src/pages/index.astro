@@ -1,4 +1,7 @@
 ---
+import { getLatestReleaseFromUrl } from "../lib/github";
+import { repository } from "../../package.json" with { type: "json" };
+
 const servers = [
   { name: 'filesystem', tag: 'stdio' },
   { name: 'memory', tag: 'stdio' },
@@ -21,7 +24,7 @@ const nodes = servers.map((s, i) => {
 const features = [
   {
     title: 'Lazy loading',
-    body: 'stdio children are spawned on the first tool, resource, or prompt call — never kept resident at startup.',
+    body: 'stdio children spawn on the first tool, resource, or prompt call instead of sitting resident at startup.',
     icon: '<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
     span: 'wide',
   },
@@ -32,24 +35,24 @@ const features = [
   },
   {
     title: 'Capability caching',
-    body: 'tools/list, resources/list and prompts/list are answered from memory in microseconds — no child is woken.',
+    body: 'tools/list, resources/list, and prompts/list are served from memory in microseconds without waking any child.',
     icon: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
   },
   {
     title: 'Fault isolation',
-    body: 'A crashing child fails only that one call. The gateway stays up and respawns the child next time.',
+    body: 'A crashing child only fails the active request. The gateway stays up and respawns the process on the next call.',
     icon: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
     span: 'wide',
   },
   {
     title: 'Protocol translation',
-    body: 'Speak stdio or HTTP/SSE northbound while routing to local stdio and remote HTTP/SSE servers southbound.',
+    body: 'Expose stdio or HTTP/SSE northbound while routing to local stdio and remote HTTP/SSE servers southbound.',
     icon: '<path d="M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22"/><path d="m18 2 4 4-4 4"/><path d="M2 6h1.9c1.5 0 2.9.9 3.6 2.2"/><path d="M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8"/><path d="m18 14 4 4-4 4"/>',
     span: 'wide',
   },
   {
-    title: 'Zero-collision namespacing',
-    body: 'Set namespace_prefix per server or let NanoGate resolve clashes automatically — stripped transparently before forwarding.',
+    title: 'Collision-free namespacing',
+    body: 'Configure namespace_prefix per server or let NanoGate resolve duplicates automatically, then strip prefixes before forwarding.',
     icon: '<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>',
   },
 ];
@@ -64,26 +67,30 @@ const stats = [
 const steps = [
   {
     k: '01',
-    title: 'Probe & cache',
-    body: 'At startup NanoGate asks every server once for its capabilities and stores them in an in-memory registry.',
-    code: 'registry ← tools · resources · prompts',
+    title: 'Probe and cache',
+    body: 'At startup, NanoGate queries each server once for its capabilities and stores them in an in-memory registry.',
+    code: 'registry: tools, resources, prompts',
   },
   {
     k: '02',
     title: 'Spawn on demand',
-    body: 'The first tools/call for a server spawns its process, strips the namespace, and streams the result back unbuffered.',
-    code: 'fs_read_file → filesystem.read_file',
+    body: 'The first tools/call for a server spawns its process, strips the namespace prefix, and streams the response unbuffered.',
+    code: 'fs_read_file -> filesystem.read_file',
   },
   {
     k: '03',
     title: 'Prune when idle',
-    body: 'No calls for idle_timeout_seconds? The child is stopped gracefully. Its tools stay listed — it just costs nothing.',
-    code: 'idle 300s → SIGTERM · RAM freed',
+    body: 'After idle_timeout_seconds with no calls, the child receives SIGTERM. Its capabilities remain listed in the registry.',
+    code: 'idle 300s -> SIGTERM, RAM freed',
   },
 ];
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const link = (p: string) => `${base}${p}`;
+const version = await getLatestReleaseFromUrl(repository, process.env.GITHUB_TOKEN)
+  .then((release) => release.tag_name.replace(/^v/, ""))
+  .catch(() => "dev");
+
 ---
 
 <!doctype html>
@@ -91,13 +98,13 @@ const link = (p: string) => `${base}${p}`;
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>NanoGate — One MCP endpoint for every MCP server</title>
+    <title>NanoGate | One MCP endpoint for every MCP server</title>
     <meta name="description" content="NanoGate multiplexes dozens of MCP servers behind a single endpoint. Lazy-loaded, capability-cached, idle-pruned, written in Go." />
     <meta name="theme-color" content="#09090b" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
     />
   </head>
@@ -146,20 +153,19 @@ const link = (p: string) => `${base}${p}`;
       <!-- HERO -->
       <section class="hero">
         <div class="hero-copy">
-          <a class="pill reveal" href={link('/roadmap/')}>
+          <a class="pill reveal" href={link('/installation/')}>
             <span class="pill-dot"></span>
-            MCP Gateway · written in Go
+            v{version} Release
             <span class="pill-arrow">→</span>
           </a>
           <h1 class="reveal" style="--d:80ms">
-            One gateway.<br />
-            <em>Every</em> MCP server.<br />
-            <span class="muted">Almost no RAM.</span>
+            One MCP endpoint.<br />
+            Every server,<br />
+            <span class="muted">zero idle RAM.</span>
           </h1>
           <p class="lede reveal" style="--d:160ms">
-            NanoGate multiplexes dozens of MCP servers behind a single endpoint — lazy-loaded,
-            capability-cached and idle-pruned, so your LLM sees every tool while your machine runs only
-            the ones in use.
+            NanoGate multiplexes local stdio and remote HTTP/SSE MCP servers behind a single gateway.
+            Capabilities stay cached in memory while unused child processes stay stopped until needed.
           </p>
           <div class="cta reveal" style="--d:240ms">
             <a class="btn" href={link('/getting-started/')}>
@@ -179,7 +185,7 @@ const link = (p: string) => `${base}${p}`;
           <div class="viz-card">
             <div class="viz-head">
               <span class="dots"><i></i><i></i><i></i></span>
-              <span class="viz-title">live · gateway topology</span>
+              <span class="viz-title">gateway topology</span>
               <span class="viz-ram"><span id="ram">0</span> MB resident</span>
             </div>
             <svg class="viz" viewBox="0 0 800 420" role="img" aria-label="LLM client connected through NanoGate to many MCP servers, only a few active">
@@ -210,7 +216,7 @@ const link = (p: string) => `${base}${p}`;
               <g transform="translate(40 172)">
                 <rect width="130" height="76" rx="16" class="node-client" />
                 <text x="65" y="33" class="t-label" text-anchor="middle">LLM client</text>
-                <text x="65" y="53" class="t-sub" text-anchor="middle">Claude · Cursor · agent</text>
+                <text x="65" y="53" class="t-sub" text-anchor="middle">Claude, Cursor, agents</text>
               </g>
 
               <!-- children wires -->
@@ -238,7 +244,7 @@ const link = (p: string) => `${base}${p}`;
                 <path d="M-13 13V-13l26 26V-13" stroke="url(#wire)" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
               </g>
               <text x="400" y="330" class="t-label" text-anchor="middle">NanoGate</text>
-              <text x="400" y="350" class="t-sub" text-anchor="middle">cache · route · prune</text>
+              <text x="400" y="350" class="t-sub" text-anchor="middle">cache / route / prune</text>
             </svg>
             <div class="viz-legend">
               <span><i class="lg-on"></i>active (spawned on call)</span>
@@ -264,11 +270,11 @@ const link = (p: string) => `${base}${p}`;
       <section class="section split">
         <div class="reveal">
           <span class="eyebrow">The problem</span>
-          <h2>Fifty MCP servers.<br /><em>Fifty</em> runtimes eating your RAM.</h2>
+          <h2>Fifty MCP servers shouldn't mean fifty idle processes.</h2>
           <p class="body">
-            Every stdio MCP server is its own Node or Python process, often tens to hundreds of megabytes
-            each. Wire 50 of them straight into your client and all 50 sit resident — even if you only touch
-            two this session.
+            Every stdio MCP server is its own Node or Python runtime, often taking tens to hundreds of
+            megabytes of memory. Connecting 50 of them straight to your client keeps all 50 resident,
+            even if you only use two during a session.
           </p>
           <p class="body">
             NanoGate keeps every tool <strong>discoverable</strong> while keeping idle processes
@@ -296,7 +302,7 @@ const link = (p: string) => `${base}${p}`;
               {Array.from({ length: 50 }).map((_, i) => <i class={`cell ${[4, 17, 31].includes(i) ? 'on-good' : ''}`}></i>)}
             </div>
           </div>
-          <p class="cmp-note">Illustrative — actual savings depend on which servers you run and how often.</p>
+          <p class="cmp-note">Illustrative comparison. Actual savings depend on which servers you run and how often they are called.</p>
         </div>
       </section>
 
@@ -304,8 +310,8 @@ const link = (p: string) => `${base}${p}`;
       <section class="section">
         <div class="section-head reveal">
           <span class="eyebrow">Features</span>
-          <h2>Small binary. <em>Big</em> leverage.</h2>
-          <p class="body center">Everything an MCP client needs from one endpoint, with none of the idle weight.</p>
+          <h2>Built for low overhead and fault isolation.</h2>
+          <p class="body center">Everything an MCP client expects from a single endpoint, without keeping unused runtimes alive.</p>
         </div>
         <div class="bento">
           {features.map((f, i) => (
@@ -324,7 +330,7 @@ const link = (p: string) => `${base}${p}`;
       <section class="section">
         <div class="section-head reveal">
           <span class="eyebrow">Lifecycle</span>
-          <h2>Cached. Spawned. <em>Pruned.</em></h2>
+          <h2>How a request moves through NanoGate.</h2>
         </div>
         <ol class="steps">
           {steps.map((s, i) => (
@@ -342,10 +348,10 @@ const link = (p: string) => `${base}${p}`;
       <section class="section split config">
         <div class="reveal">
           <span class="eyebrow">Configuration</span>
-          <h2>One YAML file.<br /><em>That's</em> the whole setup.</h2>
+          <h2>Configured in a single YAML file.</h2>
           <p class="body">
             Declare your servers, pick a northbound protocol, and point your client at NanoGate. Secrets
-            are pulled from <code class="inline">{'${ENV}'}</code> — never written to disk.
+            are expanded from <code class="inline">{'${ENV}'}</code> variables at runtime instead of being stored on disk.
           </p>
           <ul class="checks">
             <li>stdio or HTTP/SSE in both directions</li>
@@ -375,15 +381,15 @@ const link = (p: string) => `${base}${p}`;
 - <span class="k">name</span>: <span class="s">github</span>
     <span class="k">protocol</span>: <span class="s">http</span>
     <span class="k">url</span>: <span class="s">"https://mcp.example.com/sse"</span>
-    <span class="k">auth_token</span>: <span class="s">"xxxxxxxx"</span></code></pre>
+    <span class="k">auth_token</span>: <span class="s">"${'{GITHUB_TOKEN}'}"</span></code></pre>
         </div>
       </section>
 
       <!-- CTA -->
       <section class="final reveal">
         <div class="final-glow" aria-hidden="true"></div>
-        <h2>Give your LLM <em>every</em> tool.<br />Give your laptop a break.</h2>
-        <p class="body center">Build it in under a minute. Point your client at one endpoint. Done.</p>
+        <h2>Run every MCP tool without the memory tax.</h2>
+        <p class="body center">Build the binary in under a minute and point your MCP client at one endpoint.</p>
         <div class="cta center">
           <a class="btn" href={link('/getting-started/')}>Read the quickstart</a>
           <a class="btn btn-ghost" href="https://github.com/fiandev/nanogate">Star on GitHub</a>
@@ -405,7 +411,7 @@ const link = (p: string) => `${base}${p}`;
         <a href={link('/reference/cli/')}>CLI</a>
         <a href="https://github.com/fiandev/nanogate">GitHub</a>
       </nav>
-      <span class="copy">© {new Date().getFullYear()} NanoGate · MIT</span>
+      <span class="copy">© {new Date().getFullYear()} NanoGate (MIT)</span>
     </footer>
 
     <script>
@@ -520,10 +526,9 @@ const link = (p: string) => `${base}${p}`;
         --amber: #f59e0b;
         --emerald: #10b981;
         --rose: #f43f5e;
-        --serif: 'Instrument Serif', ui-serif, Georgia, serif;
         --sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
         --mono: 'JetBrains Mono', ui-monospace, monospace;
-        --grad: linear-gradient(100deg, #ffffff 0%, #e4e4e7 40%, #a1a1aa 100%);
+        --grad: linear-gradient(180deg, #ffffff 0%, #a1a1aa 100%);
       }
       * { box-sizing: border-box; margin: 0; padding: 0; }
       html { scroll-behavior: smooth; }
@@ -537,7 +542,8 @@ const link = (p: string) => `${base}${p}`;
         overflow-x: hidden;
       }
       a { color: inherit; text-decoration: none; }
-      em { font-family: var(--serif); font-style: italic; font-weight: 400; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; padding-right: 0.06em; }
+      h1, h2, h3 { text-wrap: balance; }
+      p { text-wrap: pretty; }
       ::selection { background: rgba(244, 244, 245, 0.2); }
 
       /* Background */
@@ -611,9 +617,8 @@ const link = (p: string) => `${base}${p}`;
       @keyframes pulse { 50% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0), 0 0 12px var(--emerald); } }
       h1 {
         margin: 26px 0 22px;
-        font-size: clamp(42px, 5.4vw, 70px); line-height: 1; letter-spacing: -0.045em; font-weight: 600;
+        font-size: clamp(40px, 5vw, 64px); line-height: 1.04; letter-spacing: -0.04em; font-weight: 600;
       }
-      h1 em { font-size: 1.08em; letter-spacing: -0.02em; }
       h1 .muted { color: transparent; background: linear-gradient(180deg, #a1a1aa, #52525b); -webkit-background-clip: text; background-clip: text; }
       .lede { font-size: 18px; color: var(--muted); max-width: 520px; }
       .cta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 34px; }
@@ -685,15 +690,14 @@ const link = (p: string) => `${base}${p}`;
       }
       .stat { padding: 30px 28px; border-right: 1px solid var(--line); }
       .stat:last-child { border-right: 0; }
-      .stat-v { font-size: 44px; font-weight: 600; letter-spacing: -0.04em; line-height: 1; background: linear-gradient(180deg, #ffffff, #a1a1aa); -webkit-background-clip: text; background-clip: text; color: transparent; }
+      .stat-v { font-size: 44px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.04em; line-height: 1; background: linear-gradient(180deg, #ffffff, #a1a1aa); -webkit-background-clip: text; background-clip: text; color: transparent; }
       .stat-l { margin-top: 10px; font-size: 14px; color: var(--muted); }
 
       /* Sections */
       .section { padding: 130px 0 0; }
       .section-head { text-align: center; max-width: 720px; margin: 0 auto 56px; }
       .eyebrow { display: inline-block; font: 500 12px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--amber); margin-bottom: 18px; }
-      h2 { font-size: clamp(34px, 4.4vw, 56px); line-height: 1.04; letter-spacing: -0.035em; font-weight: 600; }
-      h2 em { font-size: 1.06em; }
+      h2 { font-size: clamp(32px, 4vw, 48px); line-height: 1.08; letter-spacing: -0.03em; font-weight: 600; }
       .body { color: var(--muted); font-size: 17px; margin-top: 20px; max-width: 540px; }
       .body.center { margin-left: auto; margin-right: auto; text-align: center; }
       .body strong { color: var(--fg); font-weight: 500; }
@@ -742,7 +746,7 @@ const link = (p: string) => `${base}${p}`;
 
       /* Steps */
       .steps { list-style: none; display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; counter-reset: s; }
-      .step-k { display: block; font-family: var(--serif); font-style: italic; font-size: 54px; line-height: 1; margin-bottom: 18px; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+      .step-k { display: inline-block; font-family: var(--mono); font-size: 13px; font-weight: 500; letter-spacing: 0.08em; color: var(--amber); padding: 4px 10px; border-radius: 999px; background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.25); margin-bottom: 18px; }
       .step code { display: block; margin-top: 22px; padding: 10px 12px; border-radius: 10px; font: 12px var(--mono); color: #e4e4e7; background: rgba(0, 0, 0, 0.4); border: 1px solid var(--line); }
 
       /* Config */
@@ -769,8 +773,8 @@ const link = (p: string) => `${base}${p}`;
       .copy { color: var(--dim); }
 
       /* Reveal */
-      .reveal { opacity: 0; transform: translateY(18px); filter: blur(6px); transition: opacity 0.9s cubic-bezier(0.2, 0.8, 0.2, 1), transform 0.9s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.9s; transition-delay: var(--d, 0ms); }
-      .reveal.in { opacity: 1; transform: none; filter: none; }
+      .reveal { opacity: 0; transform: translateY(14px); transition: opacity 0.6s cubic-bezier(0.2, 0.8, 0.2, 1), transform 0.6s cubic-bezier(0.2, 0.8, 0.2, 1); transition-delay: var(--d, 0ms); }
+      .reveal.in { opacity: 1; transform: none; }
 
       /* Responsive */
       @media (max-width: 1000px) {

@@ -3,8 +3,11 @@ title: Troubleshooting
 description: Diagnose and fix common configuration, transport, and child server issues.
 ---
 
+This page explains several common issues you might encounter while running NanoGate.
+
 ## Configuration & Validation Errors
 
+### List of Error Messages
 | Error Message | Cause & Fix |
 | --- | --- |
 | `invalid protocol` | `gateway.protocol` must be `stdio` or `http` (or omitted for `stdio`). |
@@ -18,13 +21,16 @@ description: Diagnose and fix common configuration, transport, and child server 
 
 ## Missing Environment Variables in `stdio` Children
 
-**Symptom:** A `stdio` child server complains about a missing API key (e.g., `GITHUB_TOKEN is not set`) even though it is exported in your shell or `.env`.
+Sometime you got an error like, `stdio` child server complains about a missing API key (e.g., `GITHUB_TOKEN is not set`) even though it is exported in your shell or `.env`.
 
-**Cause:** NanoGate filters inherited environment variables through a security allowlist so secrets aren't leaked to every child process.
+NanoGate filters inherited environment variables through a security allowlist so secrets aren't leaked to every child process.
 
-**Fix:** Explicitly map the variable in that server's `env:` block in `nanogate.yaml`:
+### Problem Solving
+
+Explicitly map the variable in that server's `env:` block in `nanogate.yaml`:
 
 ```yaml
+mcp_servers:
   - name: github
     protocol: stdio
     command: "npx"
@@ -35,11 +41,25 @@ description: Diagnose and fix common configuration, transport, and child server 
 
 ## Empty `Authorization` Header Error on `http` Child
 
-**Symptom:** `empty Authorization header (check configured token or env var)`
+You got `empty Authorization header (check configured token or env var)`
+because you configured `headers: { Authorization: "Bearer ${MY_TOKEN}" }`, but `MY_TOKEN` was unset so `os.ExpandEnv` expanded it to `"Bearer "`
 
-**Cause:** You configured `headers: { Authorization: "Bearer ${MY_TOKEN}" }`, but `MY_TOKEN` was unset so `os.ExpandEnv` expanded it to `"Bearer "`.
+### Problem Solving
 
-**Fix:** Define `MY_TOKEN` in your shell or `.env` file, or use the top-level `auth_token: "${MY_TOKEN}"` field on the server.
+Define `MY_TOKEN` in your shell or `.env` file, or use the top-level `auth_token: "${MY_TOKEN}"` field on the server.
+
+```yaml
+mcp_servers:
+  - name: remote_api
+    protocol: http
+    url: "https://mcp.example.com/mcp"
+    auth_token: "${REMOTE_BEARER_TOKEN}" ## when just require bearer token
+    headers:
+      X-API-Key: "${REMOTE_API_KEY}" ## when you need custom header
+    cookies:
+      session: "${REMOTE_SESSION_COOKIE}" ## when you need cookie
+    namespace_prefix: "remote_"
+```
 
 ## Tools Not Appearing or Renamed Unexpectedly
 
@@ -51,7 +71,23 @@ description: Diagnose and fix common configuration, transport, and child server 
 
 Because `stdio` servers default to `lazy_load: true`, the first call after startup (or after `idle_timeout_seconds`) spawns the child process and runs the MCP `initialize` handshake. For latency-sensitive servers, set `lazy_load: false` on that server entry.
 
-## Garbled Output or Client Disconnects in `stdio` Mode
+```yaml
+mcp_servers:
+  - name: local_filesystem
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp", "./"]
+    namespace_prefix: "fs_"
+    lazy_load: false ## this will load on startup
+
+  - name: memory_graph
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-memory"]
+    lazy_load: true ## this will load on demand
+```
+
+## Client Disconnects in `stdio` Mode
 
 `stdout` is strictly reserved for JSON-RPC 2.0 NDJSON messages. Ensure any wrapper script around `nanogate` does not print to `stdout`. Use `-quiet` if your client does not handle `stderr` startup banners cleanly.
 

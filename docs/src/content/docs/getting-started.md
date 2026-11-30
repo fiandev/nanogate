@@ -5,9 +5,21 @@ description: Build and run NanoGate with your first MCP server in a few minutes.
 
 NanoGate is an **MCP Gateway** written in Go. It sits between your LLM client (Claude Desktop, Cursor, or a custom agent) and multiple downstream MCP servers (`stdio` or HTTP/SSE), exposing all of their tools, resources, and prompts through a single MCP endpoint.
 
-## 1. Install NanoGate
+## 1. Install or run NanoGate
 
-Install the prebuilt binary:
+Run directly with `npx` (requires Node.js 18+, no global install):
+
+```sh
+npx -y @fiandev/nanogate --help
+```
+
+Or install globally via npm:
+
+```sh
+npm install -g @fiandev/nanogate
+```
+
+Or install the prebuilt binary on Linux and macOS:
 
 ```sh
 curl -fsSL https://nanogate.fiandev.com/install | sh
@@ -21,7 +33,7 @@ cd nanogate
 make build
 ```
 
-This compiles `./cmd/nanogate` into `bin/nanogate` — if you built from source, use `./bin/nanogate` in the commands below instead of `nanogate`.
+This compiles `./cmd/nanogate` into `bin/nanogate` — if you built from source, use `./bin/nanogate` in the commands below instead of `nanogate`. For Windows `.exe`, `.rpm` packages, Android ARM64, and `go install`, see [Installation](/installation/).
 
 ## 2. Create `nanogate.yaml`
 

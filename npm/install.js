@@ -7,6 +7,8 @@
  * Downloads the matching prebuilt NanoGate binary from the GitHub Release
  * of the same version (e.g. v0.1.0 -> nanogate_0.1.0_linux_amd64.tar.gz),
  * verifies its SHA-256 against checksums.txt, and extracts it to bin/.
+ * It also installs the bundled default config to configs/default.yaml,
+ * which the gateway uses when no --config flag or ./nanogate.yaml exists.
  *
  * No dependencies: only Node.js built-ins + the `tar` command
  * (ships with macOS, Linux, and Windows 10+).
@@ -22,6 +24,8 @@ const path = require("node:path");
 const REPO = "fiandev/nanogate";
 const PKG_ROOT = path.join(__dirname);
 const BIN_DIR = path.join(PKG_ROOT, "bin");
+const EXAMPLE_CONFIG = path.join(PKG_ROOT, "nanogate.yaml.example");
+const DEFAULT_CONFIG = path.join(PKG_ROOT, "configs", "default.yaml");
 
 const OS_MAP = { linux: "linux", darwin: "darwin", win32: "windows" };
 const ARCH_MAP = { x64: "amd64", arm64: "arm64" };
@@ -94,6 +98,20 @@ function sha256File(filePath) {
   return hash.digest("hex");
 }
 
+function installDefaultConfig() {
+  // The gateway falls back to configs/default.yaml next to the executable
+  // (<package>/configs/default.yaml), so place the bundled example there.
+  // This is package-managed space (reinstalls overwrite it); a
+  // ./nanogate.yaml in the user's working directory is never touched.
+  if (!fs.existsSync(EXAMPLE_CONFIG)) {
+    console.log("[nanogate] no bundled config example found, skipping default config.");
+    return;
+  }
+  fs.mkdirSync(path.dirname(DEFAULT_CONFIG), { recursive: true });
+  fs.copyFileSync(EXAMPLE_CONFIG, DEFAULT_CONFIG);
+  console.log(`[nanogate] installed default config -> ${DEFAULT_CONFIG}`);
+}
+
 async function main() {
   const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8"));
   const version = pkg.version;
@@ -107,6 +125,7 @@ async function main() {
     fs.copyFileSync(process.env.NANOGATE_BINARY, binaryPath);
     if (process.platform !== "win32") fs.chmodSync(binaryPath, 0o755);
     console.log(`[nanogate] installed binary from NANOGATE_BINARY -> ${binaryPath}`);
+    installDefaultConfig();
     return;
   }
 
@@ -142,6 +161,7 @@ async function main() {
     execFileSync("tar", ["-xf", archivePath, "-C", BIN_DIR, info.binaryName], { stdio: "inherit" });
     if (info.os !== "windows") fs.chmodSync(binaryPath, 0o755);
     console.log(`[nanogate] installed ${binaryPath}`);
+    installDefaultConfig();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

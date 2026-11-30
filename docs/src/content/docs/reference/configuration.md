@@ -3,7 +3,7 @@ title: Configuration
 description: Complete nanogate.yaml schema, defaults, validation rules, and environment expansion.
 ---
 
-NanoGate is configured with a single YAML file (commonly `nanogate.yaml`).
+NanoGate is configured with a single YAML file `nanogate.yaml`.
 
 ## Config File Resolution
 
@@ -90,3 +90,43 @@ Each item in `mcp_servers` defines a downstream MCP server.
 | `auth_token` | `string` | No | Bearer token sent as `Authorization: Bearer <token>`. Takes precedence over `headers.Authorization`. |
 | `headers` | `map[string]string` | No | Additional HTTP headers sent with every request. Header names must be non-empty. |
 | `cookies` | `map[string]string` | No | HTTP cookies attached to every request. Cookie names must be non-empty. |
+
+## Hot-Reload
+
+NanoGate watches the loaded config file and applies changes to `mcp_servers[]` at runtime. Reloading is **on by default**; pass `-no-reload` to disable it. The watcher can be tuned with `-reload-interval` (default `500ms`) and `-reload-debounce` (default `150ms`). See [CLI](/reference/cli/) for the complete flag list. A minimal setup to try this with is `configs/example-hot-reload.yaml`.
+
+### What can change live
+
+Only `mcp_servers[]` is live-reloadable. Adding, removing, or updating a server is reconciled in place:
+
+- Added and updated definitions are probed once during the reload so their capabilities can be published; lazy servers are then spawned on first call (and respawned on demand after idle pruning), as at startup.
+- An updated server is drained before it is re-probed: it stops accepting new calls, in-flight calls are allowed to finish, and only then is the child replaced. NanoGate never force-kills a call in progress.
+- If a re-probe fails, that server is rolled back to its last-good definition while the rest of the reload is applied.
+- Unchanged servers keep their running state and cached capabilities.
+
+Changes to `gateway.protocol`, `gateway.listen`, `gateway.auth_token`, and `optimization.idle_timeout_seconds` require a restart. NanoGate logs `restart required` with the changed field names and keeps serving with the current settings until you restart it.
+
+### Detection and safety
+
+The watcher polls the file and compares a `SHA-256` content hash, emitting a change only after the hash has stayed stable for the debounce window. Partial writes and atomic rename churn are tolerated: an unreadable or half-written file is ignored until a stable, readable version appears.
+
+Each reload is parsed and validated before anything is applied. An invalid config is rejected atomically, the last-good config stays active, and an error is logged. Log messages name the affected servers but never include tokens or secrets.
+
+`.env` files are loaded only at startup, so editing `.env` alone does not trigger a reload. `${ENV}` references in the config are re-expanded from the process environment each time the config is reloaded.
+
+### Client-visible behavior
+
+Northbound LLM sessions are never disconnected. Changed capabilities are announced with MCP `notifications/tools/list_changed`, `notifications/resources/list_changed`, and `notifications/prompts/list_changed`; clients should re-list tools, resources, or prompts when they receive the corresponding notification. `initialize` advertises `listChanged: true` for all three capability sets.
+
+Embedders can trigger a reload programmatically with `Gateway.ReloadNow(ctx)`. There is no SIGHUP trigger in this phase.
+
+### Metrics
+
+The metrics snapshot includes a `reload` object with cumulative reload counters:
+
+| Field | Description |
+| --- | --- |
+| `total` | Reload attempts, whether accepted or rejected. |
+| `failures` | Rejected reloads (invalid config or read/parse error). |
+| `added`, `updated`, `removed` | Server changes recorded for reload attempts, including failed reloads. |
+| `last_success_unix`, `last_failure_unix` | Unix timestamp of the last accepted / rejected reload (`0` if none yet). |

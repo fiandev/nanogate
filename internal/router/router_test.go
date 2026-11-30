@@ -487,3 +487,113 @@ func TestRouterInitializeNegotiationAndVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestRouterInitializeAdvertisesListChanged(t *testing.T) {
+	tests := []struct {
+		name   string
+		req    mcp.Request
+		verify func(t *testing.T, result json.RawMessage)
+	}{
+		{
+			name: "initialize advertises listChanged for all capabilities",
+			req: mcp.Request{
+				JSONRPC: mcp.JSONRPCVersion,
+				ID:      json.RawMessage(`1`),
+				Method:  "initialize",
+				Params:  json.RawMessage(`{"protocolVersion":"2025-03-26","clientInfo":{"name":"test-client","version":"1.0"}}`),
+			},
+			verify: func(t *testing.T, result json.RawMessage) {
+				var res mcp.InitializeResult
+				if err := json.Unmarshal(result, &res); err != nil {
+					t.Fatalf("unmarshal initialize result: %v", err)
+				}
+				if res.Capabilities.Tools == nil || !res.Capabilities.Tools.ListChanged {
+					t.Errorf("tools.listChanged not advertised: %+v", res.Capabilities.Tools)
+				}
+				if res.Capabilities.Resources == nil || !res.Capabilities.Resources.ListChanged {
+					t.Errorf("resources.listChanged not advertised: %+v", res.Capabilities.Resources)
+				}
+				if res.Capabilities.Prompts == nil || !res.Capabilities.Prompts.ListChanged {
+					t.Errorf("prompts.listChanged not advertised: %+v", res.Capabilities.Prompts)
+				}
+				// Assert the wire format too, since listChanged is omitempty.
+				var raw struct {
+					Capabilities struct {
+						Tools     map[string]json.RawMessage `json:"tools"`
+						Resources map[string]json.RawMessage `json:"resources"`
+						Prompts   map[string]json.RawMessage `json:"prompts"`
+					} `json:"capabilities"`
+				}
+				if err := json.Unmarshal(result, &raw); err != nil {
+					t.Fatalf("unmarshal raw initialize result: %v", err)
+				}
+				for name, caps := range map[string]map[string]json.RawMessage{
+					"tools":     raw.Capabilities.Tools,
+					"resources": raw.Capabilities.Resources,
+					"prompts":   raw.Capabilities.Prompts,
+				} {
+					if got := string(caps["listChanged"]); got != "true" {
+						t.Errorf("%s.listChanged = %s, want true", name, got)
+					}
+				}
+			},
+		},
+		{
+			name: "tools/list still works",
+			req:  mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage(`2`), Method: "tools/list"},
+			verify: func(t *testing.T, result json.RawMessage) {
+				var res mcp.ListToolsResult
+				if err := json.Unmarshal(result, &res); err != nil {
+					t.Fatalf("unmarshal tools/list result: %v", err)
+				}
+				if len(res.Tools) != 3 {
+					t.Errorf("len(Tools) = %d, want 3", len(res.Tools))
+				}
+			},
+		},
+		{
+			name: "resources/list still works",
+			req:  mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage(`3`), Method: "resources/list"},
+			verify: func(t *testing.T, result json.RawMessage) {
+				var res mcp.ListResourcesResult
+				if err := json.Unmarshal(result, &res); err != nil {
+					t.Fatalf("unmarshal resources/list result: %v", err)
+				}
+				if len(res.Resources) != 2 {
+					t.Errorf("len(Resources) = %d, want 2", len(res.Resources))
+				}
+			},
+		},
+		{
+			name: "prompts/list still works",
+			req:  mcp.Request{JSONRPC: mcp.JSONRPCVersion, ID: json.RawMessage(`4`), Method: "prompts/list"},
+			verify: func(t *testing.T, result json.RawMessage) {
+				var res mcp.ListPromptsResult
+				if err := json.Unmarshal(result, &res); err != nil {
+					t.Fatalf("unmarshal prompts/list result: %v", err)
+				}
+				if len(res.Prompts) != 2 {
+					t.Errorf("len(Prompts) = %d, want 2", len(res.Prompts))
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := &fakeInvoker{}
+			r := New(setupTestRegistry(), inv, nil)
+			resp, err := r.Handle(context.Background(), tc.req, nil)
+			if err != nil {
+				t.Fatalf("Handle error: %v", err)
+			}
+			if resp.Error != nil {
+				t.Fatalf("unexpected RPCError: %+v", resp.Error)
+			}
+			tc.verify(t, resp.Result)
+			if got := inv.count(); got != 0 {
+				t.Errorf("invoker calls = %d, want 0 for local methods", got)
+			}
+		})
+	}
+}

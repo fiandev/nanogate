@@ -2,9 +2,8 @@ name: PR
 
 on:
   pull_request:
-    branches: [master]
   push:
-    branches: [master]
+    branches: [master, dev]
 
 permissions:
   contents: read
@@ -64,6 +63,9 @@ jobs:
 
       - name: Check platform mapping
         run: node npm/test-mapping.js
+
+      - name: Check bundled config
+        run: node npm/test-config.js
 
       - name: Pack dry run
         working-directory: npm

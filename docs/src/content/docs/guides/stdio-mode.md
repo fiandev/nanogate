@@ -25,23 +25,27 @@ mcp_servers:
 
 ## Client Setup (Claude Desktop / Cursor)
 
-Point your client at the compiled `nanogate` binary and your `nanogate.yaml` file:
+Make sure `nanogate` is installed first (see [Installation](/installation/)). Find its absolute path with `which nanogate`, then point your client at the binary and your `nanogate.yaml` file:
+
+```sh
+which nanogate
+```
 
 ```json
 {
   "mcpServers": {
     "nanogate": {
-      "command": "/absolute/path/to/bin/nanogate",
+      "command": "/usr/local/bin/nanogate",
       "args": ["-config", "/absolute/path/to/nanogate.yaml"]
     }
   }
 }
 ```
 
-When you run `./bin/nanogate -config nanogate.yaml` manually in a terminal, NanoGate prints this exact JSON snippet (with resolved absolute paths) to `stderr` so you can copy and paste it directly.
+When you run `nanogate -config nanogate.yaml` in a terminal, NanoGate prints this exact JSON snippet (with resolved absolute paths) to `stderr` so you can copy and paste it directly.
 
 :::tip
-If your client spawns `nanogate` from a working directory other than the repo root, always pass **absolute paths** to both the `nanogate` binary and `-config`.
+GUI clients like Claude Desktop and Cursor often launch with a minimal `PATH`, so pass the full path from `which nanogate` (and an absolute path to `-config`) rather than a bare command name or relative path.
 :::
 
 ## Protocol Discipline (`stdout` vs `stderr`)

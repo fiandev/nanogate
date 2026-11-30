@@ -8,14 +8,20 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/fiandev/nanogate/internal/child"
 	"github.com/fiandev/nanogate/internal/config"
 	"github.com/fiandev/nanogate/internal/mcp"
 	"github.com/fiandev/nanogate/internal/observability"
 	"github.com/fiandev/nanogate/internal/registry"
+	"github.com/fiandev/nanogate/internal/reload"
 	"github.com/fiandev/nanogate/internal/router"
 	"github.com/fiandev/nanogate/internal/transport/northbound"
 	"github.com/fiandev/nanogate/internal/transport/southbound"
@@ -44,6 +50,42 @@ type ServerStatus struct {
 	Err       error
 }
 
+const (
+	// probeTimeout bounds each individual child probe during a reload so a
+	// single wedged downstream server cannot stall the whole reconciliation.
+	probeTimeout = 10 * time.Second
+	// maxProbeWorkers bounds reload fan-out for large (100+) server sets.
+	maxProbeWorkers = 8
+)
+
+// Option customizes Gateway construction. Options are applied before the
+// northbound transport is built so injected stdio streams reach that server.
+type Option func(*Gateway)
+
+// WithConfigWatch enables hot-reload of path. Zero/negative interval and
+// debounce values fall back to the watcher defaults.
+func WithConfigWatch(path string, interval, debounce time.Duration) Option {
+	return func(g *Gateway) {
+		g.watchPath = path
+		g.watchInterval = interval
+		g.watchDebounce = debounce
+	}
+}
+
+// WithoutConfigWatch explicitly disables config watching (the default).
+func WithoutConfigWatch() Option {
+	return func(g *Gateway) { g.watchPath = "" }
+}
+
+// WithStdio overrides the stdio streams. It is primarily useful for tests;
+// without it the gateway uses os.Stdin/os.Stdout as before.
+func WithStdio(r io.Reader, w io.Writer) Option {
+	return func(g *Gateway) {
+		g.stdioR = r
+		g.stdioW = w
+	}
+}
+
 // Gateway wires configuration, child lifecycle management, capability registry,
 // request router, observability, and the northbound transport server.
 type Gateway struct {
@@ -55,24 +97,46 @@ type Gateway struct {
 	router     *router.Router
 	northbound runner
 	onReady    func([]ServerStatus)
+	hub        *northbound.Hub
+
+	stdioR io.Reader
+	stdioW io.Writer
+
+	watchPath     string
+	watchInterval time.Duration
+	watchDebounce time.Duration
+
+	// reloadMu serializes reloads and guards cfg/runCtx across Run, watcher
+	// emissions and manual ReloadNow calls.
+	reloadMu sync.Mutex
+	runCtx   context.Context
 }
 
-// New constructs a Gateway from cfg and logger.
+// New constructs a Gateway from cfg and logger. Config watching is disabled.
 func New(cfg *config.Config, logger *slog.Logger) (*Gateway, error) {
-	return newWithStdio(cfg, logger, os.Stdin, os.Stdout)
+	return NewWithOptions(cfg, logger)
 }
 
 // NewWithStdio constructs a Gateway using custom stdio streams when protocol is stdio.
 func NewWithStdio(cfg *config.Config, logger *slog.Logger, r io.Reader, w io.Writer) (*Gateway, error) {
-	return newWithStdio(cfg, logger, r, w)
+	return NewWithOptions(cfg, logger, WithStdio(r, w))
 }
 
-func newWithStdio(cfg *config.Config, logger *slog.Logger, r io.Reader, w io.Writer) (*Gateway, error) {
+// NewWithOptions constructs a Gateway with optional config watching and
+// injectable stdio streams. With no options it behaves exactly like New.
+func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*Gateway, error) {
 	if cfg == nil {
 		return nil, errors.New("config must not be nil")
 	}
 	if logger == nil {
 		logger = observability.NewLogger("info")
+	}
+
+	g := &Gateway{stdioR: os.Stdin, stdioW: os.Stdout}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(g)
+		}
 	}
 
 	metrics := observability.NewMetrics()
@@ -88,26 +152,27 @@ func newWithStdio(cfg *config.Config, logger *slog.Logger, r io.Reader, w io.Wri
 	reg := registry.New()
 	rtr := router.New(reg, mgr, metrics)
 	handler := routerHandler{router: rtr}
+	hub := northbound.NewHub(logger)
 
 	var nb runner
 	switch cfg.Gateway.Protocol {
 	case "", "stdio":
-		nb = northbound.NewStdioServer(r, w, handler, logger)
+		nb = northbound.NewStdioServer(g.stdioR, g.stdioW, handler, logger, northbound.WithHub(hub))
 	case "http":
-		nb = northbound.NewHTTPServer(cfg.Gateway.Listen, cfg.Gateway.AuthToken, handler, logger)
+		nb = northbound.NewHTTPServer(cfg.Gateway.Listen, cfg.Gateway.AuthToken, handler, logger, northbound.WithHub(hub))
 	default:
 		return nil, fmt.Errorf("unsupported protocol %q", cfg.Gateway.Protocol)
 	}
 
-	return &Gateway{
-		cfg:        cfg,
-		logger:     logger,
-		metrics:    metrics,
-		manager:    mgr,
-		registry:   reg,
-		router:     rtr,
-		northbound: nb,
-	}, nil
+	g.cfg = cfg
+	g.logger = logger
+	g.metrics = metrics
+	g.manager = mgr
+	g.registry = reg
+	g.router = rtr
+	g.northbound = nb
+	g.hub = hub
+	return g, nil
 }
 
 // Manager returns the underlying child.Manager.
@@ -119,17 +184,32 @@ func (g *Gateway) Registry() *registry.Registry { return g.registry }
 // Metrics returns the gateway metrics collector.
 func (g *Gateway) Metrics() *observability.Metrics { return g.metrics }
 
+// Notifier returns the hub used to broadcast list-change notifications to
+// active northbound sessions.
+func (g *Gateway) Notifier() *northbound.Hub { return g.hub }
+
 // SetOnReady registers a callback invoked once initial server probing completes.
 func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
 	g.onReady = fn
 }
 
-// Run probes configured servers, starts the idle reaper, and serves northbound
-// traffic until ctx is cancelled or the northbound server exits.
+// Run probes configured servers, starts the idle reaper and optional config
+// watcher, and serves northbound traffic until ctx is cancelled or the
+// northbound server exits.
 func (g *Gateway) Run(ctx context.Context) error {
-	statuses := make([]ServerStatus, len(g.cfg.MCPServers))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Keep reloads out until startup probing has populated the registry: a
+	// watcher is not started yet, but a manual ReloadNow call may already be
+	// waiting on a caller goroutine.
+	g.reloadMu.Lock()
+	g.runCtx = runCtx
+	servers := slices.Clone(g.cfg.MCPServers)
+
+	statuses := make([]ServerStatus, len(servers))
 	var wg sync.WaitGroup
-	for i, srv := range g.cfg.MCPServers {
+	for i, srv := range servers {
 		wg.Add(1)
 		go func(idx int, s config.Server) {
 			defer wg.Done()
@@ -159,6 +239,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}(i, srv)
 	}
 	wg.Wait()
+	g.reloadMu.Unlock()
 
 	if ctx.Err() != nil {
 		_ = g.manager.Close()
@@ -169,9 +250,42 @@ func (g *Gateway) Run(ctx context.Context) error {
 		g.onReady(statuses)
 	}
 
-	g.manager.Start(ctx)
-	runErr := g.northbound.Run(ctx)
+	// Start watching only after startup probing so a reload cannot race the
+	// initial registry population.
+	var watcherDone chan struct{}
+	if g.watchPath != "" {
+		watcherDone = make(chan struct{})
+		w := reload.New(g.watchPath,
+			reload.WithInterval(g.watchInterval),
+			reload.WithDebounce(g.watchDebounce),
+		)
+		go func() {
+			defer close(watcherDone)
+			if err := w.Run(runCtx, func(emitCtx context.Context, ev reload.Event) {
+				if err := g.applyReload(emitCtx, ev); err != nil {
+					g.logger.Error("config reload failed",
+						"path", ev.Path, "version", ev.Version, "error", err)
+				}
+			}); err != nil {
+				g.logger.Error("config watcher stopped", "path", g.watchPath, "error", err)
+			}
+		}()
+	}
 
+	// Cancel first, then join: a reload already in progress must finish (and
+	// may be draining a child) before any client is closed by manager.Close.
+	stopWatcher := func() {
+		cancel()
+		if watcherDone != nil {
+			<-watcherDone
+		}
+	}
+	defer stopWatcher()
+
+	g.manager.Start(runCtx)
+	runErr := g.northbound.Run(runCtx)
+
+	stopWatcher()
 	if closeErr := g.manager.Close(); closeErr != nil {
 		g.logger.Error("child manager close error", "error", closeErr)
 	}
@@ -185,4 +299,360 @@ func (g *Gateway) Run(ctx context.Context) error {
 	)
 
 	return runErr
+}
+
+// ReloadNow loads the watched config file and applies it as a synthetic event.
+// It is the hook for manual triggers such as SIGHUP.
+func (g *Gateway) ReloadNow(ctx context.Context) error {
+	// Hold reloadMu across the load as well as the apply: a watcher event
+	// cannot then land in the window between reading the file and applying it
+	// and be overwritten by an older snapshot.
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	path := g.watchPath
+	if path == "" {
+		return errors.New("config watch is not configured; cannot reload")
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		return g.applyReloadLocked(ctx, reload.Event{
+			Path: path,
+			Err:  fmt.Errorf("load config %q: %w", path, err),
+		})
+	}
+	return g.applyReloadLocked(ctx, reload.Event{Path: path, Config: cfg})
+}
+
+// reloadOutcome is the per-change result of one reconciliation pass.
+type reloadOutcome struct {
+	change       reload.Change
+	ok           bool
+	caps         mcp.Capabilities
+	err          error
+	rolledBack   bool
+	keepLastGood bool
+}
+
+// applyReload atomically reconciles manager, registry and config with ev.
+// A bad event leaves the last-good state untouched; a partially failing set
+// of server changes publishes only the servers with good capabilities.
+func (g *Gateway) applyReload(ctx context.Context, ev reload.Event) error {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+	return g.applyReloadLocked(ctx, ev)
+}
+
+// applyReloadLocked implements applyReload. The caller must hold reloadMu.
+func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error {
+	if ev.Err != nil || ev.Config == nil {
+		err := ev.Err
+		if err == nil {
+			err = errors.New("reload event has no config")
+		}
+		g.logger.Error("config reload rejected",
+			"path", ev.Path, "version", ev.Version, "error", err)
+		g.metrics.RecordReload(false, 0, 0, 0)
+		return fmt.Errorf("reload config %q (version %d): %w", ev.Path, ev.Version, err)
+	}
+
+	diff := reload.DiffConfigs(g.cfg, ev.Config)
+	if diff.GatewayOnly {
+		// Gateway settings (protocol, listen, auth, optimization) require a
+		// restart, even when server changes are applied in the same reload.
+		// Log only changed field names, never their values.
+		g.logger.Info("restart required for changed gateway settings",
+			"changed_fields", changedGatewayFields(g.cfg.Gateway, ev.Config.Gateway))
+	}
+	if !diff.HasServerChanges() {
+		return nil
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx := g.runCtx
+	if runCtx == nil {
+		runCtx = ctx
+	}
+
+	oldCaps := g.registry.Snapshot()
+	oldNames := g.exposedNames()
+
+	outcomes := make([]reloadOutcome, len(diff.Changes))
+	// Retire removed and updated servers sequentially: draining blocks new
+	// calls while an in-flight call is allowed to finish naturally. runCtx is
+	// the long-lived run context, never a short reload timeout.
+	for i, ch := range diff.Changes {
+		outcomes[i].change = ch
+		switch ch.Kind {
+		case reload.Removed, reload.Updated:
+			if err := g.manager.Retire(runCtx, ch.Name); err != nil {
+				outcomes[i].err = fmt.Errorf("retire server %s: %w", ch.Name, err)
+				outcomes[i].keepLastGood = true
+				// A failed Retire may have removed the manager entry (e.g. a
+				// client Close error). Re-register the last-good definition so
+				// the manager matches the preserved config and a later reload
+				// can retry cleanly. A canceled drain restores the entry in
+				// place, so there is nothing to re-add in that case.
+				if _, ok := g.manager.State(ch.Name); !ok {
+					if addErr := g.manager.Add(ch.Before); addErr != nil {
+						outcomes[i].err = errors.Join(outcomes[i].err,
+							fmt.Errorf("restore server %s after failed retire: %w", ch.Name, addErr))
+					}
+				}
+				continue
+			}
+			if ch.Kind == reload.Removed {
+				outcomes[i].ok = true
+			}
+		}
+	}
+
+	probeJobs := make([]int, 0, len(outcomes))
+	for i, out := range outcomes {
+		if out.err == nil && (out.change.Kind == reload.Added || out.change.Kind == reload.Updated) {
+			probeJobs = append(probeJobs, i)
+		}
+	}
+	if len(probeJobs) > 0 {
+		workers := maxProbeWorkers
+		if len(probeJobs) < workers {
+			workers = len(probeJobs)
+		}
+		jobs := make(chan int, len(probeJobs))
+		var probeWG sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			probeWG.Add(1)
+			go func() {
+				defer probeWG.Done()
+				for i := range jobs {
+					g.probeChange(ctx, runCtx, &outcomes[i])
+				}
+			}()
+		}
+		for _, i := range probeJobs {
+			jobs <- i
+		}
+		close(jobs)
+		probeWG.Wait()
+	}
+
+	published := make(map[string]registry.ServerCapabilities, len(oldCaps))
+	for _, s := range oldCaps {
+		published[s.Name] = s
+	}
+	applied := make(map[string]config.Server, len(ev.Config.MCPServers))
+	for _, s := range diff.Unchanged {
+		applied[s.Name] = s
+	}
+
+	var (
+		added, updated, removed int
+		errs                    []error
+	)
+	for _, out := range outcomes {
+		ch := out.change
+		if out.err != nil {
+			errs = append(errs, out.err)
+			g.logger.Warn("reload change failed",
+				"server", ch.Name, "kind", changeKindName(ch.Kind), "error", out.err)
+		}
+		switch ch.Kind {
+		case reload.Added:
+			if out.ok {
+				published[ch.Name] = registry.ServerCapabilities{
+					Name:            ch.Name,
+					NamespacePrefix: ch.After.NamespacePrefix,
+					Caps:            out.caps,
+				}
+				applied[ch.Name] = ch.After
+				added++
+			} else {
+				delete(published, ch.Name)
+			}
+		case reload.Updated:
+			switch {
+			case out.ok:
+				published[ch.Name] = registry.ServerCapabilities{
+					Name:            ch.Name,
+					NamespacePrefix: ch.After.NamespacePrefix,
+					Caps:            out.caps,
+				}
+				applied[ch.Name] = ch.After
+				updated++
+			case out.rolledBack, out.keepLastGood:
+				// Keep the last known-good caps (already in published) and
+				// definition for this server so a later reload can retry.
+				applied[ch.Name] = ch.Before
+			default:
+				delete(published, ch.Name)
+			}
+		case reload.Removed:
+			if out.keepLastGood {
+				// Retire failed: withdraw nothing, including the config entry.
+				applied[ch.Name] = ch.Before
+			} else {
+				delete(published, ch.Name)
+				if out.ok {
+					removed++
+				}
+			}
+		}
+	}
+
+	newCaps := make([]registry.ServerCapabilities, 0, len(published))
+	for _, s := range published {
+		newCaps = append(newCaps, s)
+	}
+	slices.SortFunc(newCaps, func(a, b registry.ServerCapabilities) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	// Single atomic publish point for tools/resources/prompts.
+	g.registry.ReplaceAll(newCaps)
+
+	// Notify only for categories whose exposed names (including namespaces
+	// and collision suffixes) actually changed.
+	newNames := g.exposedNames()
+	for _, n := range []struct {
+		method  string
+		changed bool
+	}{
+		{method: "notifications/tools/list_changed", changed: !maps.Equal(oldNames.tools, newNames.tools)},
+		{method: "notifications/resources/list_changed", changed: !maps.Equal(oldNames.resources, newNames.resources)},
+		{method: "notifications/prompts/list_changed", changed: !maps.Equal(oldNames.prompts, newNames.prompts)},
+	} {
+		if !n.changed {
+			continue
+		}
+		if err := g.hub.Broadcast(mcp.Notification{
+			JSONRPC: mcp.JSONRPCVersion,
+			Method:  n.method,
+		}); err != nil {
+			g.logger.Warn("reload notification failed", "method", n.method, "error", err)
+		}
+	}
+
+	// Keep last-good gateway settings: those are not reloadable. Only server
+	// definitions that applied successfully become the new config.
+	next := *ev.Config
+	next.Gateway = g.cfg.Gateway
+	next.MCPServers = make([]config.Server, 0, len(applied))
+	// Include names kept by a failed Retire even though the new config omits
+	// them, so last-good definitions survive for a later retry. Old order is
+	// kept first, then any newly added names.
+	seen := make(map[string]struct{}, len(applied))
+	appendApplied := func(name string) {
+		if _, dup := seen[name]; dup {
+			return
+		}
+		if def, ok := applied[name]; ok {
+			seen[name] = struct{}{}
+			next.MCPServers = append(next.MCPServers, def)
+		}
+	}
+	for _, s := range g.cfg.MCPServers {
+		appendApplied(s.Name)
+	}
+	for _, s := range ev.Config.MCPServers {
+		appendApplied(s.Name)
+	}
+	g.cfg = &next
+
+	success := len(errs) == 0
+	g.metrics.RecordReload(success, added, updated, removed)
+	g.logger.Info("config reload applied",
+		"version", ev.Version,
+		"added", added, "updated", updated, "removed", removed,
+		"success", success,
+	)
+	if !success {
+		return fmt.Errorf("apply config reload version %d: %w", ev.Version, errors.Join(errs...))
+	}
+	return nil
+}
+
+// probeChange adds and probes one server, rolling it back on failure so a bad
+// downstream definition never becomes visible to northbound clients.
+func (g *Gateway) probeChange(ctx, runCtx context.Context, out *reloadOutcome) {
+	name := out.change.Name
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	if err := g.manager.Add(out.change.After); err != nil {
+		out.err = fmt.Errorf("add server %s: %w", name, err)
+		return
+	}
+	caps, err := g.manager.Probe(probeCtx, name)
+	if err == nil {
+		out.ok = true
+		out.caps = caps
+		return
+	}
+
+	out.err = fmt.Errorf("probe server %s: %w", name, err)
+	var rollbackErrs []error
+	if rbErr := g.manager.Retire(runCtx, name); rbErr != nil {
+		rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback retire server %s: %w", name, rbErr))
+	}
+	if out.change.Kind == reload.Updated {
+		if addErr := g.manager.Add(out.change.Before); addErr != nil {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback add server %s: %w", name, addErr))
+		} else {
+			out.rolledBack = true
+		}
+	}
+	if len(rollbackErrs) > 0 {
+		out.err = errors.Join(append([]error{out.err}, rollbackErrs...)...)
+	}
+}
+
+type exposedNames struct {
+	tools     map[string]struct{}
+	resources map[string]struct{}
+	prompts   map[string]struct{}
+}
+
+func (g *Gateway) exposedNames() exposedNames {
+	return exposedNames{
+		tools:     itemNames(g.registry.ListTools(), func(t mcp.Tool) string { return t.Name }),
+		resources: itemNames(g.registry.ListResources(), func(r mcp.Resource) string { return r.URI }),
+		prompts:   itemNames(g.registry.ListPrompts(), func(p mcp.Prompt) string { return p.Name }),
+	}
+}
+
+func itemNames[T any](items []T, key func(T) string) map[string]struct{} {
+	out := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		out[key(item)] = struct{}{}
+	}
+	return out
+}
+
+func changeKindName(k reload.ChangeKind) string {
+	switch k {
+	case reload.Added:
+		return "added"
+	case reload.Updated:
+		return "updated"
+	case reload.Removed:
+		return "removed"
+	default:
+		return "unknown"
+	}
+}
+
+// changedGatewayFields reports only field names, never values, so secrets in
+// the config can never reach the logs.
+func changedGatewayFields(old, next config.Gateway) []string {
+	ov, nv := reflect.ValueOf(old), reflect.ValueOf(next)
+	var fields []string
+	for i := 0; i < ov.NumField(); i++ {
+		if !reflect.DeepEqual(ov.Field(i).Interface(), nv.Field(i).Interface()) {
+			fields = append(fields, ov.Type().Field(i).Name)
+		}
+	}
+	return fields
 }

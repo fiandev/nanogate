@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -49,20 +50,41 @@ func (s Server) IsLazyLoad() bool {
 	return s.Protocol == "stdio"
 }
 
+// parseError marks YAML parse failures so Load can re-attach the file path
+// without changing Parse's error message for callers that only have bytes.
+type parseError struct{ err error }
+
+func (e *parseError) Error() string { return "parse config: " + e.err.Error() }
+func (e *parseError) Unwrap() error { return e.err }
+
+// Parse expands ${ENV} vars in data, unmarshals YAML, and validates the result.
+// It is the read-independent counterpart of Load, used by config file watchers.
+func Parse(data []byte) (*Config, error) {
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(os.ExpandEnv(string(data))), &cfg); err != nil {
+		return nil, &parseError{err: err}
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
 // Load reads the file, expands ${ENV} vars, and validates.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
-	var cfg Config
-	if err := yaml.Unmarshal([]byte(os.ExpandEnv(string(raw))), &cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
-	}
-	if err := cfg.Validate(); err != nil {
+	cfg, err := Parse(raw)
+	if err != nil {
+		var pe *parseError
+		if errors.As(err, &pe) {
+			return nil, fmt.Errorf("parse config %q: %w", path, pe.err)
+		}
 		return nil, err
 	}
-	return &cfg, nil
+	return cfg, nil
 }
 
 func (c *Config) Validate() error {

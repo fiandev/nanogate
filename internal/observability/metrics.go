@@ -28,6 +28,7 @@ type Snapshot struct {
 	TotalRequests  uint64                   `json:"total_requests"`
 	TotalErrors    uint64                   `json:"total_errors"`
 	Children       map[string]ChildSnapshot `json:"children"`
+	Reload         ReloadStats              `json:"reload"`
 }
 
 // Metrics tracks thread-safe per-child request, error, latency, active count, and RAM savings.
@@ -37,6 +38,7 @@ type Metrics struct {
 	children       map[string]*childMetrics
 	activeChildren int
 	ramSavedBytes  uint64
+	reload         ReloadStats
 }
 
 // NewMetrics creates an initialized Metrics collector.
@@ -128,6 +130,7 @@ func (m *Metrics) Snapshot() Snapshot {
 		ActiveChildren: m.activeChildren,
 		RAMSavedBytes:  m.ramSavedBytes,
 		Children:       make(map[string]ChildSnapshot, len(m.children)),
+		Reload:         m.reload,
 	}
 
 	for name, cm := range m.children {
