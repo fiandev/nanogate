@@ -19,11 +19,22 @@ type serverEntry struct {
 	caps            mcp.Capabilities
 }
 
+// ServerCapabilities is a detached server definition. Snapshot returns these so
+// a caller can restore the previous registry state after a failed reload.
+type ServerCapabilities struct {
+	Name            string
+	NamespacePrefix string
+	Caps            mcp.Capabilities
+}
+
 // Registry caches capabilities per child server, resolves namespace collisions,
 // and provides thread-safe reverse lookups for routing.
 type Registry struct {
 	mu      sync.RWMutex
 	servers map[string]serverEntry
+
+	// version is incremented on every mutation so callers can detect changes.
+	version uint64
 
 	tools     []mcp.Tool
 	resources []mcp.Resource
@@ -52,9 +63,10 @@ func (r *Registry) SetServer(server, namespacePrefix string, caps mcp.Capabiliti
 
 	r.servers[server] = serverEntry{
 		namespacePrefix: namespacePrefix,
-		caps:            caps,
+		caps:            cloneCapabilities(caps),
 	}
 	r.rebuildLocked()
+	r.version++
 }
 
 // RemoveServer removes a server's cached capabilities and rebuilds the index.
@@ -67,6 +79,75 @@ func (r *Registry) RemoveServer(server string) {
 	}
 	delete(r.servers, server)
 	r.rebuildLocked()
+	r.version++
+}
+
+// Snapshot returns detached server definitions in stable name order. Mutating
+// the returned values (including nested slices) never affects the registry.
+func (r *Registry) Snapshot() []ServerCapabilities {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	names := make([]string, 0, len(r.servers))
+	for name := range r.servers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	out := make([]ServerCapabilities, 0, len(names))
+	for _, name := range names {
+		entry := r.servers[name]
+		out = append(out, ServerCapabilities{
+			Name:            name,
+			NamespacePrefix: entry.namespacePrefix,
+			Caps:            cloneCapabilities(entry.caps),
+		})
+	}
+	return out
+}
+
+// ReplaceAll atomically replaces the whole server set and rebuilds the merged
+// capability index exactly once. Collisions are recomputed from scratch using
+// the same deterministic namespacing as SetServer/RemoveServer.
+func (r *Registry) ReplaceAll(servers []ServerCapabilities) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	next := make(map[string]serverEntry, len(servers))
+	for _, s := range servers {
+		next[s.Name] = serverEntry{
+			namespacePrefix: s.NamespacePrefix,
+			caps:            cloneCapabilities(s.Caps),
+		}
+	}
+	r.servers = next
+	r.rebuildLocked()
+	r.version++
+}
+
+// Version returns the number of mutations applied to the registry.
+func (r *Registry) Version() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	return r.version
+}
+
+// cloneCapabilities deep-copies capability slices so neither callers nor
+// snapshots can mutate the registry's stored definitions after ingestion.
+func cloneCapabilities(caps mcp.Capabilities) mcp.Capabilities {
+	out := mcp.Capabilities{
+		Tools:     slices.Clone(caps.Tools),
+		Resources: slices.Clone(caps.Resources),
+		Prompts:   slices.Clone(caps.Prompts),
+	}
+	for i := range out.Tools {
+		out.Tools[i].InputSchema = slices.Clone(out.Tools[i].InputSchema)
+	}
+	for i := range out.Prompts {
+		out.Prompts[i].Arguments = slices.Clone(out.Prompts[i].Arguments)
+	}
+	return out
 }
 
 // ListTools returns a copy of all cached, namespaced tools.
