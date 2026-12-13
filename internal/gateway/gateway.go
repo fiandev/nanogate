@@ -20,6 +20,7 @@ import (
 	"github.com/fiandev/nanogate/internal/config"
 	"github.com/fiandev/nanogate/internal/mcp"
 	"github.com/fiandev/nanogate/internal/observability"
+	"github.com/fiandev/nanogate/internal/pool"
 	"github.com/fiandev/nanogate/internal/registry"
 	"github.com/fiandev/nanogate/internal/reload"
 	"github.com/fiandev/nanogate/internal/router"
@@ -93,6 +94,7 @@ type Gateway struct {
 	logger     *slog.Logger
 	metrics    *observability.Metrics
 	manager    *child.Manager
+	balancer   *pool.Balancer
 	registry   *registry.Registry
 	router     *router.Router
 	northbound runner
@@ -149,8 +151,13 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 		return nil, fmt.Errorf("create child manager: %w", err)
 	}
 
+	bal, err := pool.NewBalancer(cfg, mgr, logger)
+	if err != nil {
+		return nil, fmt.Errorf("create pool balancer: %w", err)
+	}
+
 	reg := registry.New()
-	rtr := router.New(reg, mgr, metrics)
+	rtr := router.New(reg, bal, metrics)
 	handler := routerHandler{router: rtr}
 	hub := northbound.NewHub(logger)
 
@@ -168,6 +175,7 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	g.logger = logger
 	g.metrics = metrics
 	g.manager = mgr
+	g.balancer = bal
 	g.registry = reg
 	g.router = rtr
 	g.northbound = nb
@@ -177,6 +185,9 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 
 // Manager returns the underlying child.Manager.
 func (g *Gateway) Manager() *child.Manager { return g.manager }
+
+// Balancer returns the underlying pool.Balancer.
+func (g *Gateway) Balancer() *pool.Balancer { return g.balancer }
 
 // Registry returns the underlying capability registry.
 func (g *Gateway) Registry() *registry.Registry { return g.registry }
@@ -217,7 +228,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 				Name:     s.Name,
 				Protocol: s.Protocol,
 			}
-			caps, err := g.manager.Probe(ctx, s.Name)
+			caps, err := g.probeLogicalServer(ctx, s)
 			if err != nil {
 				g.logger.Warn("child probe failed", "server", s.Name, "error", err)
 				st.Err = err
@@ -283,9 +294,13 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer stopWatcher()
 
 	g.manager.Start(runCtx)
+	g.balancer.Start(runCtx)
 	runErr := g.northbound.Run(runCtx)
 
 	stopWatcher()
+	if closeErr := g.balancer.Close(); closeErr != nil {
+		g.logger.Error("pool balancer close error", "error", closeErr)
+	}
 	if closeErr := g.manager.Close(); closeErr != nil {
 		g.logger.Error("child manager close error", "error", closeErr)
 	}
@@ -381,31 +396,28 @@ func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error 
 	oldNames := g.exposedNames()
 
 	outcomes := make([]reloadOutcome, len(diff.Changes))
-	// Retire removed and updated servers sequentially: draining blocks new
-	// calls while an in-flight call is allowed to finish naturally. runCtx is
-	// the long-lived run context, never a short reload timeout.
+	// Retire removed and updated (or removed/changed pool) instances
+	// sequentially: draining blocks new calls while in-flight calls finish
+	// naturally. Unaffected pool instances keep running untouched.
 	for i, ch := range diff.Changes {
 		outcomes[i].change = ch
 		switch ch.Kind {
-		case reload.Removed, reload.Updated:
-			if err := g.manager.Retire(runCtx, ch.Name); err != nil {
-				outcomes[i].err = fmt.Errorf("retire server %s: %w", ch.Name, err)
+		case reload.Removed:
+			if err := g.retireServerInstances(runCtx, ch.Name, ch.Before.ResolvedInstances()); err != nil {
+				outcomes[i].err = err
 				outcomes[i].keepLastGood = true
-				// A failed Retire may have removed the manager entry (e.g. a
-				// client Close error). Re-register the last-good definition so
-				// the manager matches the preserved config and a later reload
-				// can retry cleanly. A canceled drain restores the entry in
-				// place, so there is nothing to re-add in that case.
-				if _, ok := g.manager.State(ch.Name); !ok {
-					if addErr := g.manager.Add(ch.Before); addErr != nil {
-						outcomes[i].err = errors.Join(outcomes[i].err,
-							fmt.Errorf("restore server %s after failed retire: %w", ch.Name, addErr))
-					}
-				}
+				_ = g.balancer.SetServer(ch.Before)
 				continue
 			}
-			if ch.Kind == reload.Removed {
-				outcomes[i].ok = true
+			g.balancer.RemoveServer(ch.Name)
+			outcomes[i].ok = true
+		case reload.Updated:
+			toRetire := diffUpdatedInstances(ch.Before.ResolvedInstances(), ch.After.ResolvedInstances())
+			if err := g.retireServerInstances(runCtx, ch.Name, toRetire); err != nil {
+				outcomes[i].err = err
+				outcomes[i].keepLastGood = true
+				_ = g.balancer.SetServer(ch.Before)
+				continue
 			}
 		}
 	}
@@ -574,33 +586,156 @@ func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error 
 	return nil
 }
 
-// probeChange adds and probes one server, rolling it back on failure so a bad
-// downstream definition never becomes visible to northbound clients.
+// probeLogicalServer probes instances of srv in order until one succeeds,
+// returning a single capability set for the logical server.
+func (g *Gateway) probeLogicalServer(ctx context.Context, srv config.Server) (mcp.Capabilities, error) {
+	instances := srv.ResolvedInstances()
+	var errs []error
+	for _, inst := range instances {
+		caps, err := g.manager.Probe(ctx, inst.Name)
+		if err == nil {
+			return caps, nil
+		}
+		errs = append(errs, fmt.Errorf("instance %s: %w", inst.Name, err))
+	}
+	return mcp.Capabilities{}, errors.Join(errs...)
+}
+
+func (g *Gateway) retireServerInstances(ctx context.Context, serverName string, instances []config.Server) error {
+	var retired []config.Server
+	for _, inst := range instances {
+		g.balancer.MarkDraining(serverName, inst.Name)
+		if err := g.manager.Retire(ctx, inst.Name); err != nil {
+			retireErr := fmt.Errorf("retire server %s: %w", inst.Name, err)
+			if _, ok := g.manager.State(inst.Name); !ok {
+				if addErr := g.manager.Add(inst); addErr != nil {
+					retireErr = errors.Join(retireErr,
+						fmt.Errorf("restore server %s after failed retire: %w", inst.Name, addErr))
+				}
+			}
+			for _, prev := range retired {
+				if addErr := g.manager.Add(prev); addErr != nil {
+					retireErr = errors.Join(retireErr,
+						fmt.Errorf("restore server %s after failed retire: %w", prev.Name, addErr))
+				}
+			}
+			return retireErr
+		}
+		retired = append(retired, inst)
+	}
+	return nil
+}
+
+// diffUpdatedInstances returns instances from before that were removed or
+// modified in after. Unchanged instances are excluded so they are not drained.
+func diffUpdatedInstances(before, after []config.Server) []config.Server {
+	afterMap := make(map[string]config.Server, len(after))
+	for _, inst := range after {
+		afterMap[inst.Name] = inst
+	}
+	var toRetire []config.Server
+	for _, b := range before {
+		a, ok := afterMap[b.Name]
+		if !ok || !reflect.DeepEqual(b, a) {
+			toRetire = append(toRetire, b)
+		}
+	}
+	return toRetire
+}
+
+// probeChange adds and probes one logical server (or its newly added/changed
+// pool instances), rolling back on failure so a bad downstream definition never
+// becomes visible to northbound clients.
 func (g *Gateway) probeChange(ctx, runCtx context.Context, out *reloadOutcome) {
 	name := out.change.Name
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	if err := g.manager.Add(out.change.After); err != nil {
-		out.err = fmt.Errorf("add server %s: %w", name, err)
-		return
+	afterInsts := out.change.After.ResolvedInstances()
+	var toAdd []config.Server
+	var retiredBefore []config.Server
+
+	if out.change.Kind == reload.Added {
+		toAdd = afterInsts
+	} else {
+		beforeInsts := out.change.Before.ResolvedInstances()
+		beforeMap := make(map[string]config.Server, len(beforeInsts))
+		for _, b := range beforeInsts {
+			beforeMap[b.Name] = b
+		}
+		for _, a := range afterInsts {
+			b, ok := beforeMap[a.Name]
+			if !ok || !reflect.DeepEqual(b, a) {
+				toAdd = append(toAdd, a)
+			}
+		}
+		retiredBefore = diffUpdatedInstances(beforeInsts, afterInsts)
 	}
-	caps, err := g.manager.Probe(probeCtx, name)
+
+	var added []config.Server
+	for _, inst := range toAdd {
+		if err := g.manager.Add(inst); err != nil {
+			out.err = fmt.Errorf("add server %s: %w", inst.Name, err)
+			g.rollbackProbe(runCtx, out, added, retiredBefore)
+			return
+		}
+		added = append(added, inst)
+	}
+
+	// Probe newly added/changed instances if any; otherwise (e.g. strategy or
+	// namespace_prefix change only, or instance removal) probe the surviving pool.
+	probeTargets := added
+	if len(probeTargets) == 0 {
+		probeTargets = afterInsts
+	}
+
+	var (
+		caps mcp.Capabilities
+		err  error
+	)
+	var probeErrs []error
+	for _, inst := range probeTargets {
+		caps, err = g.manager.Probe(probeCtx, inst.Name)
+		if err == nil {
+			break
+		}
+		probeErrs = append(probeErrs, fmt.Errorf("instance %s: %w", inst.Name, err))
+	}
 	if err == nil {
+		if balErr := g.balancer.SetServer(out.change.After); balErr != nil {
+			out.err = fmt.Errorf("update pool %s: %w", name, balErr)
+			g.rollbackProbe(runCtx, out, added, retiredBefore)
+			return
+		}
 		out.ok = true
 		out.caps = caps
 		return
 	}
 
-	out.err = fmt.Errorf("probe server %s: %w", name, err)
+	out.err = fmt.Errorf("probe server %s: %w", name, errors.Join(probeErrs...))
+	g.rollbackProbe(runCtx, out, added, retiredBefore)
+}
+
+func (g *Gateway) rollbackProbe(runCtx context.Context, out *reloadOutcome, added, retiredBefore []config.Server) {
 	var rollbackErrs []error
-	if rbErr := g.manager.Retire(runCtx, name); rbErr != nil {
-		rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback retire server %s: %w", name, rbErr))
+	for _, inst := range added {
+		if rbErr := g.manager.Retire(runCtx, inst.Name); rbErr != nil {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback retire server %s: %w", inst.Name, rbErr))
+		}
 	}
 	if out.change.Kind == reload.Updated {
-		if addErr := g.manager.Add(out.change.Before); addErr != nil {
-			rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback add server %s: %w", name, addErr))
-		} else {
+		allRestored := true
+		for _, inst := range retiredBefore {
+			if addErr := g.manager.Add(inst); addErr != nil {
+				allRestored = false
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback add server %s: %w", inst.Name, addErr))
+			}
+		}
+		if balErr := g.balancer.SetServer(out.change.Before); balErr != nil {
+			allRestored = false
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback pool %s: %w", out.change.Name, balErr))
+		}
+		if allRestored {
 			out.rolledBack = true
 		}
 	}

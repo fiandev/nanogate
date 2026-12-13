@@ -11,7 +11,7 @@ NanoGate is developed in phases. Phase 1 (the core gateway) is complete and usab
 | --- | --- | --- | --- |
 | 1 | Core MCP Gateway | **Complete** | — |
 | 2 | Dynamic Config Hot-Reload | **Complete** | Phase 1 |
-| 3 | Backend Load Balancing | Planned | Phase 1, Phase 2 |
+| 3 | Backend Load Balancing | **Complete** | Phase 1, Phase 2 |
 | 4 | Web GUI Dashboard | Planned | Phase 1–3 |
 
 Each phase is additive: NanoGate keeps its current lazy-loading, fault-isolation, and authentication behavior as the default, and later phases layer new capabilities on top without changing the northbound MCP contract.
@@ -20,18 +20,18 @@ Each phase is additive: NanoGate keeps its current lazy-loading, fault-isolation
 flowchart LR
     P1["Phase 1 — Core Gateway<br/>Complete"]
     P2["Phase 2 — Hot-Reload<br/>Complete"]
-    P3["Phase 3 — Load Balancing<br/>Planned"]
+    P3["Phase 3 — Load Balancing<br/>Complete"]
     P4["Phase 4 — Web Dashboard<br/>Planned"]
 
     P1 -->|"stable base"| P2
     P2 -->|"pool membership changes go live"| P3
     P3 -->|"telemetry from pools"| P4
 
-    classDef done color:#dcfce7,stroke:#16a34a;
-    classDef next color:#fef3c7,stroke:#d97706;
-    classDef later color:#f1f5f9,stroke:#64748b;
-    class P1,P2 done;
-    class P3,P4 later;
+    classDef done fill:#dcfce7,stroke:#16a34a,color:#14532d;
+    classDef next fill:#fef3c7,stroke:#d97706,color:#451a03;
+    classDef later fill:#f1f5f9,stroke:#64748b,color:#0f172a;
+    class P1,P2,P3 done;
+    class P4 next;
 ```
 
 `fill` sets the node background; `color` sets the label text. Keep them paired so every status badge stays high-contrast in both light and dark site themes.
@@ -91,11 +91,11 @@ sequenceDiagram
 - Reload counters are available in the metrics snapshot under `reload` (total, failures, added, updated, removed, last success/failure).
 - `.env` changes do not trigger reload; `${ENV}` is re-expanded from the process environment on reload. `Gateway.ReloadNow(ctx)` is a manual hook — there is no SIGHUP trigger in this phase.
 
-## Phase 3 — Backend Load Balancing (Planned)
+## Phase 3 — Backend Load Balancing (Complete)
 
 **Goal:** route tool calls across pools of identical backend MCP server instances for higher throughput and redundancy.
 
-This phase introduces the idea that one logical server definition may map to several equivalent instances. The registry continues to expose a single namespaced capability set, while the router selects a healthy instance per call. Phase 2 makes pool membership mutable at runtime, so instances can be added or drained without a restart.
+One logical server definition in `mcp_servers[]` can map to multiple `instances[]` (supporting both `stdio` and `http` endpoints with inheritance from server-level defaults). The registry exposes a single namespaced capability set, while `pool.Balancer` selects a healthy instance per call. Phase 2 hot-reload reconciles pool membership at runtime, draining only removed or modified instances while unaffected instances keep serving.
 
 ```mermaid
 flowchart TD
@@ -116,10 +116,11 @@ flowchart TD
 ```
 
 **Key behaviors**
-- Pluggable selection strategies (for example round-robin and least-latency), configured per logical server.
-- Unhealthy instances are ejected from the pool and retried later; a failed call is isolated to that instance.
-- Capabilities are probed per logical server, so the registry cache does not grow with pool size.
-- Lazy loading and idle pruning still apply — instances in a pool are spawned and stopped independently.
+- Pluggable selection strategies configured per logical server via `strategy` (`round_robin` by default, `least_latency` using EWMA latency, or custom strategies registered via `pool.RegisterStrategy`).
+- Passive failure ejection (`health_check.failure_threshold`, default `1`) isolates failed calls to the failing instance and ejects it for `health_check.cooldown_seconds` (default `30s`) before half-open retry; single-instance servers bypass ejection so respawn behavior is preserved.
+- Optional periodic active `ping` health checks (`health_check.interval_seconds > 0`) probe running, eager, or cooldown-elapsed instances while leaving stopped `lazy_load` instances asleep.
+- Capabilities are probed once per logical server (falling back across pool instances if one fails), so the registry cache does not grow with pool size.
+- Lazy loading and idle pruning apply independently to every instance in a pool (`<server>/<instance>`).
 
 ## Phase 4 — Web GUI Dashboard (Planned)
 

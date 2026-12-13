@@ -167,7 +167,9 @@ func NewManager(
 	}
 
 	for _, srv := range cfg.MCPServers {
-		m.servers[srv.Name] = newEntry(srv)
+		for _, inst := range srv.ResolvedInstances() {
+			m.servers[inst.Name] = newEntry(inst)
+		}
 	}
 
 	m.reaper = optimize.NewReaper(m.idleTimeout, m.reaperInterval, m.idleCandidates, m.stopIdle)

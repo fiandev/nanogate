@@ -1,5 +1,6 @@
-BIN := bin/nanogate
-BIN_ANDROID := bin/nanogate-android
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+BIN := bin/nanogate-$(VERSION)
+BIN_ANDROID := bin/nanogate-$(VERSION)-android
 
 .PHONY: build build-android run test lint fmt tidy clean
 build: ; go build -o $(BIN) ./cmd/nanogate
