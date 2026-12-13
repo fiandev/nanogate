@@ -62,7 +62,7 @@ type Server struct {
 	Headers         map[string]string `yaml:"headers"`
 	Cookies         map[string]string `yaml:"cookies"`
 	NamespacePrefix string            `yaml:"namespace_prefix"`
-	LazyLoad        *bool             `yaml:"lazy_load"` // default true for stdio
+	LazyLoad        *bool             `yaml:"lazy_load"`          // default true for stdio
 	Strategy        string            `yaml:"strategy,omitempty"` // round_robin (default) | least_latency
 	HealthCheck     HealthCheck       `yaml:"health_check,omitempty"`
 	Instances       []Instance        `yaml:"instances,omitempty"`
