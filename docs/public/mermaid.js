@@ -105,11 +105,23 @@ const renderMermaid = async () => {
       theme: 'base',
       themeVariables: isLight ? LIGHT_THEME_VARS : DARK_THEME_VARS,
     });
-    diagrams.forEach((el) => {
+    let index = 0;
+    for (const el of diagrams) {
+      index += 1;
       el.removeAttribute('data-processed');
       el.textContent = el.dataset.mermaidSrc;
-    });
-    await mermaid.run({ nodes: diagrams });
+      try {
+        const { svg, bindFunctions } = await mermaid.render(
+          `nanogate-mermaid-${index}`,
+          el.dataset.mermaidSrc,
+        );
+        el.innerHTML = svg;
+        bindFunctions?.(el);
+      } catch (err) {
+        // Keep the source text visible if a single diagram fails to render.
+        console.error('Mermaid render failed', err);
+      }
+    }
     diagrams.forEach((el) => {
       const svg = el.querySelector('svg');
       if (svg) {

@@ -27,6 +27,30 @@ type Optimization struct {
 	IdleTimeoutSeconds int `yaml:"idle_timeout_seconds"`
 }
 
+const (
+	StrategyRoundRobin   = "round_robin"
+	StrategyLeastLatency = "least_latency"
+)
+
+type HealthCheck struct {
+	FailureThreshold int `yaml:"failure_threshold"`
+	CooldownSeconds  int `yaml:"cooldown_seconds"`
+	IntervalSeconds  int `yaml:"interval_seconds"`
+}
+
+type Instance struct {
+	Name      string            `yaml:"name"`
+	Protocol  string            `yaml:"protocol"` // stdio | http
+	Command   string            `yaml:"command"`
+	Args      []string          `yaml:"args"`
+	Env       map[string]string `yaml:"env"`
+	URL       string            `yaml:"url"`
+	AuthToken string            `yaml:"auth_token"`
+	Headers   map[string]string `yaml:"headers"`
+	Cookies   map[string]string `yaml:"cookies"`
+	LazyLoad  *bool             `yaml:"lazy_load"`
+}
+
 type Server struct {
 	Name            string            `yaml:"name"`
 	Protocol        string            `yaml:"protocol"` // stdio | http
@@ -38,7 +62,98 @@ type Server struct {
 	Headers         map[string]string `yaml:"headers"`
 	Cookies         map[string]string `yaml:"cookies"`
 	NamespacePrefix string            `yaml:"namespace_prefix"`
-	LazyLoad        *bool             `yaml:"lazy_load"` // default true for stdio
+	LazyLoad        *bool             `yaml:"lazy_load"`          // default true for stdio
+	Strategy        string            `yaml:"strategy,omitempty"` // round_robin (default) | least_latency
+	HealthCheck     HealthCheck       `yaml:"health_check,omitempty"`
+	Instances       []Instance        `yaml:"instances,omitempty"`
+}
+
+// EffectiveStrategy returns the normalized selection strategy for s, defaulting
+// to round_robin when unset.
+func (s Server) EffectiveStrategy() string {
+	switch strings.ToLower(strings.TrimSpace(s.Strategy)) {
+	case "", "round_robin", "round-robin":
+		return StrategyRoundRobin
+	case "least_latency", "least-latency":
+		return StrategyLeastLatency
+	default:
+		return s.Strategy
+	}
+}
+
+// EffectiveHealthCheck returns s.HealthCheck with defaults applied for unset
+// fields (failure_threshold=1, cooldown_seconds=30).
+func (s Server) EffectiveHealthCheck() HealthCheck {
+	hc := s.HealthCheck
+	if hc.FailureThreshold <= 0 {
+		hc.FailureThreshold = 1
+	}
+	if hc.CooldownSeconds <= 0 {
+		hc.CooldownSeconds = 30
+	}
+	return hc
+}
+
+// IsPool reports whether the server defines a pool of multiple instances.
+func (s Server) IsPool() bool {
+	return len(s.Instances) > 0
+}
+
+// ResolvedInstances expands s into concrete per-instance Server definitions
+// suitable for registering with child.Manager. For single-instance servers
+// (len(Instances) == 0), it returns []Server{s} unchanged.
+func (s Server) ResolvedInstances() []Server {
+	if len(s.Instances) == 0 {
+		return []Server{s}
+	}
+	out := make([]Server, len(s.Instances))
+	for i, inst := range s.Instances {
+		instName := inst.Name
+		if instName == "" {
+			instName = fmt.Sprintf("%d", i)
+		}
+		resolved := Server{
+			Name:            s.Name + "/" + instName,
+			Protocol:        firstNonEmpty(inst.Protocol, s.Protocol),
+			Command:         firstNonEmpty(inst.Command, s.Command),
+			Args:            inst.Args,
+			Env:             inst.Env,
+			URL:             firstNonEmpty(inst.URL, s.URL),
+			AuthToken:       firstNonEmpty(inst.AuthToken, s.AuthToken),
+			Headers:         inst.Headers,
+			Cookies:         inst.Cookies,
+			NamespacePrefix: s.NamespacePrefix,
+			LazyLoad:        inst.LazyLoad,
+		}
+		if len(resolved.Args) == 0 && len(s.Args) > 0 {
+			resolved.Args = s.Args
+		}
+		if len(resolved.Env) == 0 && len(s.Env) > 0 {
+			resolved.Env = s.Env
+		}
+		if len(resolved.Headers) == 0 && len(s.Headers) > 0 {
+			resolved.Headers = s.Headers
+		}
+		if len(resolved.Cookies) == 0 && len(s.Cookies) > 0 {
+			resolved.Cookies = s.Cookies
+		}
+		if resolved.LazyLoad == nil {
+			resolved.LazyLoad = s.LazyLoad
+		}
+		if resolved.LazyLoad == nil && resolved.Protocol == "stdio" {
+			t := true
+			resolved.LazyLoad = &t
+		}
+		out[i] = resolved
+	}
+	return out
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // IsLazyLoad returns whether the server should be lazily spawned.
@@ -106,37 +221,81 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("server name missing or duplicated: %q", s.Name)
 		}
 		seen[s.Name] = true
-		switch s.Protocol {
-		case "stdio":
-			if s.Command == "" {
-				return fmt.Errorf("server %s: command required", s.Name)
-			}
-			for k := range s.Env {
-				if strings.TrimSpace(k) == "" {
-					return fmt.Errorf("server %s: env name must not be empty", s.Name)
-				}
-			}
-			if s.LazyLoad == nil {
-				t := true
-				s.LazyLoad = &t
-			}
-		case "http":
-			if s.URL == "" {
-				return fmt.Errorf("server %s: url required", s.Name)
-			}
-			for k := range s.Headers {
-				if strings.TrimSpace(k) == "" {
-					return fmt.Errorf("server %s: header name must not be empty", s.Name)
-				}
-			}
-			for k := range s.Cookies {
-				if strings.TrimSpace(k) == "" {
-					return fmt.Errorf("server %s: cookie name must not be empty", s.Name)
-				}
-			}
+
+		switch strings.ToLower(strings.TrimSpace(s.Strategy)) {
+		case "", "round_robin", "round-robin", "least_latency", "least-latency":
 		default:
-			return fmt.Errorf("server %s: invalid protocol %q", s.Name, s.Protocol)
+			return fmt.Errorf("server %s: invalid strategy %q", s.Name, s.Strategy)
 		}
+
+		if s.HealthCheck.FailureThreshold < 0 {
+			return fmt.Errorf("server %s: health_check.failure_threshold must be >= 0", s.Name)
+		}
+		if s.HealthCheck.CooldownSeconds < 0 {
+			return fmt.Errorf("server %s: health_check.cooldown_seconds must be >= 0", s.Name)
+		}
+		if s.HealthCheck.IntervalSeconds < 0 {
+			return fmt.Errorf("server %s: health_check.interval_seconds must be >= 0", s.Name)
+		}
+
+		if len(s.Instances) == 0 {
+			if err := validateEndpoint(s.Name, s); err != nil {
+				return err
+			}
+			continue
+		}
+
+		seenInst := make(map[string]bool, len(s.Instances))
+		resolved := s.ResolvedInstances()
+		for j := range resolved {
+			inst := &resolved[j]
+			if seenInst[inst.Name] {
+				return fmt.Errorf("server %s: duplicate instance name %q", s.Name, inst.Name)
+			}
+			seenInst[inst.Name] = true
+			if err := validateEndpoint(inst.Name, inst); err != nil {
+				return err
+			}
+			if s.Instances[j].LazyLoad == nil && s.LazyLoad == nil && inst.Protocol == "stdio" {
+				t := true
+				s.Instances[j].LazyLoad = &t
+			}
+		}
+	}
+	return nil
+}
+
+func validateEndpoint(label string, s *Server) error {
+	switch s.Protocol {
+	case "stdio":
+		if s.Command == "" {
+			return fmt.Errorf("server %s: command required", label)
+		}
+		for k := range s.Env {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("server %s: env name must not be empty", label)
+			}
+		}
+		if s.LazyLoad == nil {
+			t := true
+			s.LazyLoad = &t
+		}
+	case "http":
+		if s.URL == "" {
+			return fmt.Errorf("server %s: url required", label)
+		}
+		for k := range s.Headers {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("server %s: header name must not be empty", label)
+			}
+		}
+		for k := range s.Cookies {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("server %s: cookie name must not be empty", label)
+			}
+		}
+	default:
+		return fmt.Errorf("server %s: invalid protocol %q", label, s.Protocol)
 	}
 	return nil
 }

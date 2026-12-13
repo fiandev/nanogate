@@ -424,3 +424,114 @@ func TestLoadParseErrorKeepsPath(t *testing.T) {
 		t.Fatalf("Load() error = %q, want path %q", err.Error(), p)
 	}
 }
+
+func TestPoolConfigParsingAndValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+		check   func(t *testing.T, cfg *Config)
+	}{
+		{
+			name: "pooled mixed stdio and http with inheritance",
+			yaml: `
+mcp_servers:
+  - name: math
+    protocol: stdio
+    command: /usr/bin/math-mcp
+    namespace_prefix: "math_"
+    strategy: least-latency
+    health_check:
+      failure_threshold: 2
+      cooldown_seconds: 15
+      interval_seconds: 5
+    instances:
+      - name: a
+      - name: b
+        args: ["--fast"]
+      - name: c
+        protocol: http
+        url: https://math-c.internal/mcp
+`,
+			check: func(t *testing.T, cfg *Config) {
+				srv := cfg.MCPServers[0]
+				if !srv.IsPool() {
+					t.Fatal("expected IsPool() = true")
+				}
+				if got := srv.EffectiveStrategy(); got != StrategyLeastLatency {
+					t.Fatalf("EffectiveStrategy() = %q, want %q", got, StrategyLeastLatency)
+				}
+				hc := srv.EffectiveHealthCheck()
+				if hc.FailureThreshold != 2 || hc.CooldownSeconds != 15 || hc.IntervalSeconds != 5 {
+					t.Fatalf("EffectiveHealthCheck() = %+v, want {2 15 5}", hc)
+				}
+				insts := srv.ResolvedInstances()
+				if len(insts) != 3 {
+					t.Fatalf("len(ResolvedInstances) = %d, want 3", len(insts))
+				}
+				if insts[0].Name != "math/a" || insts[0].Command != "/usr/bin/math-mcp" || !insts[0].IsLazyLoad() {
+					t.Fatalf("unexpected insts[0]: %+v", insts[0])
+				}
+				if insts[1].Name != "math/b" || len(insts[1].Args) != 1 || insts[1].Args[0] != "--fast" {
+					t.Fatalf("unexpected insts[1]: %+v", insts[1])
+				}
+				if insts[2].Name != "math/c" || insts[2].Protocol != "http" || insts[2].URL != "https://math-c.internal/mcp" || insts[2].IsLazyLoad() {
+					t.Fatalf("unexpected insts[2]: %+v", insts[2])
+				}
+			},
+		},
+		{
+			name: "invalid strategy rejected",
+			yaml: `
+mcp_servers:
+  - name: math
+    protocol: http
+    url: https://math.internal/mcp
+    strategy: random_walk
+`,
+			wantErr: "invalid strategy",
+		},
+		{
+			name: "duplicate instance names rejected",
+			yaml: `
+mcp_servers:
+  - name: math
+    protocol: http
+    instances:
+      - name: dup
+        url: https://a.internal/mcp
+      - name: dup
+        url: https://b.internal/mcp
+`,
+			wantErr: "duplicate instance name",
+		},
+		{
+			name: "negative health check interval rejected",
+			yaml: `
+mcp_servers:
+  - name: math
+    protocol: http
+    url: https://math.internal/mcp
+    health_check:
+      interval_seconds: -1
+`,
+			wantErr: "interval_seconds must be >= 0",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.yaml))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Parse() err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse() unexpected error: %v", err)
+			}
+			tc.check(t, cfg)
+		})
+	}
+}
