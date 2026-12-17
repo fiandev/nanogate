@@ -28,6 +28,12 @@ type Client interface {
 
 // NewClient constructs a southbound Client for the configured server.
 func NewClient(cfg config.Server, logger *slog.Logger) (Client, error) {
+	return NewClientWithEnv(cfg, logger)
+}
+
+// NewClientWithEnv constructs a southbound Client with optional extra
+// environment variables ("KEY=VALUE") appended to stdio child processes.
+func NewClientWithEnv(cfg config.Server, logger *slog.Logger, extraEnv ...string) (Client, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -36,7 +42,7 @@ func NewClient(cfg config.Server, logger *slog.Logger) (Client, error) {
 		if cfg.Command == "" {
 			return nil, fmt.Errorf("server %s: command required for stdio", cfg.Name)
 		}
-		return NewStdioClient(cfg, logger), nil
+		return NewStdioClient(cfg, logger, extraEnv...), nil
 	case "http":
 		if cfg.URL == "" {
 			return nil, fmt.Errorf("server %s: url required for http", cfg.Name)

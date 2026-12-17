@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fiandev/nanogate/internal/auth"
@@ -23,9 +24,12 @@ import (
 const maxHTTPBodyBytes = 10 << 20 // 10 MiB
 
 type sseSession struct {
-	id   string
-	ch   chan []byte
-	done chan struct{}
+	id             string
+	ch             chan []byte
+	done           chan struct{}
+	pending        *pendingRPC
+	supportsElicit atomic.Bool
+	sendFn         func(context.Context, []byte) error
 }
 
 var (
@@ -38,6 +42,27 @@ var (
 // ID implements Session.
 func (s *sseSession) ID() string {
 	return s.id
+}
+
+// SessionID implements Elicitor.
+func (s *sseSession) SessionID() string {
+	return s.id
+}
+
+// SupportsElicitation implements Elicitor.
+func (s *sseSession) SupportsElicitation() bool {
+	return s.supportsElicit.Load()
+}
+
+// Elicit implements Elicitor by pushing an "elicitation/create" request over SSE.
+func (s *sseSession) Elicit(ctx context.Context, params mcp.ElicitationCreateParams) (mcp.ElicitationCreateResult, error) {
+	return waitElicitation(ctx, s.pending, func(req mcp.Request) error {
+		b, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		return s.sendFn(ctx, b)
+	}, params)
 }
 
 // Notify implements Session. It never waits for the SSE writer: a full queue
@@ -243,9 +268,13 @@ func (s *HTTPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := &sseSession{
-		id:   id,
-		ch:   make(chan []byte, 64),
-		done: make(chan struct{}),
+		id:      id,
+		ch:      make(chan []byte, 64),
+		done:    make(chan struct{}),
+		pending: newPendingRPC(),
+	}
+	sess.sendFn = func(ctx context.Context, msg []byte) error {
+		return s.sendSession(ctx, sess, msg)
 	}
 
 	// Register before the endpoint event is sent so a reload racing with
@@ -305,10 +334,32 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, err := decodeRequest(w, r)
+	body := http.MaxBytesReader(w, r.Body, maxHTTPBodyBytes)
+	defer body.Close()
+
+	data, err := io.ReadAll(body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, mcp.NewErrorResponse(nil, mcp.NewParseError(err.Error())))
 		return
+	}
+	var req mcp.Request
+	if err := json.Unmarshal(data, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, mcp.NewErrorResponse(nil, mcp.NewParseError(err.Error())))
+		return
+	}
+
+	// Route responses to server-initiated requests (e.g. elicitation/create).
+	if req.Method == "" && len(req.ID) > 0 {
+		var resp mcp.Response
+		if err := json.Unmarshal(data, &resp); err == nil {
+			sess.pending.resolve(resp)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	if req.Method == "initialize" {
+		sess.supportsElicit.Store(mcp.ClientSupportsElicitation(req.Params))
 	}
 
 	w.WriteHeader(http.StatusAccepted)
@@ -338,7 +389,8 @@ func (s *HTTPServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 			return s.sendSession(ctx, sess, compact)
 		}
 
-		resp, hErr := s.handler.Handle(ctx, req, emit)
+		callCtx := WithElicitor(ctx, sess)
+		resp, hErr := s.handler.Handle(callCtx, req, emit)
 		if mcp.IsNotification(&req) {
 			return
 		}

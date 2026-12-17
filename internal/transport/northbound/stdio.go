@@ -28,6 +28,9 @@ type StdioServer struct {
 	hub     *Hub
 	id      string
 
+	pending        *pendingRPC
+	supportsElicit atomic.Bool
+
 	writeMu sync.Mutex
 	wg      sync.WaitGroup
 }
@@ -64,7 +67,25 @@ func NewStdioServer(r io.Reader, w io.Writer, handler Handler, logger *slog.Logg
 		logger:  logger,
 		hub:     cfg.hub,
 		id:      fmt.Sprintf("stdio-%d", stdioSessionSeq.Add(1)),
+		pending: newPendingRPC(),
 	}
+}
+
+// SessionID implements Elicitor.
+func (s *StdioServer) SessionID() string {
+	return s.id
+}
+
+// SupportsElicitation implements Elicitor.
+func (s *StdioServer) SupportsElicitation() bool {
+	return s.supportsElicit.Load()
+}
+
+// Elicit implements Elicitor by sending an "elicitation/create" request over stdio.
+func (s *StdioServer) Elicit(ctx context.Context, params mcp.ElicitationCreateParams) (mcp.ElicitationCreateResult, error) {
+	return waitElicitation(ctx, s.pending, func(req mcp.Request) error {
+		return s.writeJSON(req)
+	}, params)
 }
 
 // ID implements Session.
@@ -158,11 +179,25 @@ func (s *StdioServer) dispatchLine(ctx context.Context, line []byte) {
 		return
 	}
 
+	// Route responses to server-initiated requests (e.g. elicitation/create).
+	if req.Method == "" && len(req.ID) > 0 {
+		var resp mcp.Response
+		if err := json.Unmarshal(line, &resp); err == nil {
+			s.pending.resolve(resp)
+		}
+		return
+	}
+
+	if req.Method == "initialize" {
+		s.supportsElicit.Store(mcp.ClientSupportsElicitation(req.Params))
+	}
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 
-		resp, err := s.handler.Handle(ctx, req, nil)
+		callCtx := WithElicitor(ctx, s)
+		resp, err := s.handler.Handle(callCtx, req, nil)
 		if mcp.IsNotification(&req) {
 			return
 		}

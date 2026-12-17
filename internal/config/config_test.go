@@ -535,3 +535,81 @@ mcp_servers:
 		})
 	}
 }
+
+func TestParseTokenSaver(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+		check   func(t *testing.T, cfg *Config)
+	}{
+		{
+			name: "defaults applied when enabled",
+			yaml: `
+gateway:
+  optimization:
+    token_saver:
+      enabled: true
+`,
+			check: func(t *testing.T, cfg *Config) {
+				ts := cfg.Gateway.Optimization.TokenSaver
+				if !ts.Enabled {
+					t.Fatal("expected enabled=true")
+				}
+				if ts.Provider != "rtk" {
+					t.Fatalf("provider = %q, want rtk", ts.Provider)
+				}
+				if ts.Edition != "oss" {
+					t.Fatalf("edition = %q, want oss", ts.Edition)
+				}
+				if ts.Version != "latest" {
+					t.Fatalf("version = %q, want latest", ts.Version)
+				}
+				if !ts.IsAutoDownload() {
+					t.Fatal("expected auto_download=true by default")
+				}
+				if ts.Telemetry {
+					t.Fatal("expected telemetry=false")
+				}
+			},
+		},
+		{
+			name: "telemetry true rejected",
+			yaml: `
+gateway:
+  optimization:
+    token_saver:
+      enabled: true
+      telemetry: true
+`,
+			wantErr: "token_saver.telemetry must be false",
+		},
+		{
+			name: "invalid edition rejected",
+			yaml: `
+gateway:
+  optimization:
+    token_saver:
+      enabled: true
+      edition: enterprise
+`,
+			wantErr: "invalid token_saver.edition",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.yaml))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Parse() err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse() unexpected error: %v", err)
+			}
+			tc.check(t, cfg)
+		})
+	}
+}

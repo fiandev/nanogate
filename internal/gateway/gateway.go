@@ -24,6 +24,8 @@ import (
 	"github.com/fiandev/nanogate/internal/registry"
 	"github.com/fiandev/nanogate/internal/reload"
 	"github.com/fiandev/nanogate/internal/router"
+	"github.com/fiandev/nanogate/internal/security"
+	"github.com/fiandev/nanogate/internal/tokensaver"
 	"github.com/fiandev/nanogate/internal/transport/northbound"
 	"github.com/fiandev/nanogate/internal/transport/southbound"
 )
@@ -97,6 +99,8 @@ type Gateway struct {
 	balancer   *pool.Balancer
 	registry   *registry.Registry
 	router     *router.Router
+	security   *security.Engine
+	tokenSaver *tokensaver.Manager
 	northbound runner
 	onReady    func([]ServerStatus)
 	hub        *northbound.Hub
@@ -142,8 +146,9 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	}
 
 	metrics := observability.NewMetrics()
+	ts := tokensaver.NewManager(cfg.Gateway.Optimization.TokenSaver, logger)
 	factory := func(srv config.Server) (child.Client, error) {
-		return southbound.NewClient(srv, logger)
+		return southbound.NewClientWithEnv(srv, logger, ts.ChildEnv(os.Getenv("PATH"))...)
 	}
 
 	mgr, err := child.NewManager(cfg, factory, metrics, logger)
@@ -158,6 +163,11 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 
 	reg := registry.New()
 	rtr := router.New(reg, bal, metrics)
+	if cfg.Gateway.Optimization.TokenSaver.Enabled {
+		rtr.SetTokenSaver(ts)
+	}
+	sec := security.NewEngine(cfg)
+	rtr.SetSecurity(sec)
 	handler := routerHandler{router: rtr}
 	hub := northbound.NewHub(logger)
 
@@ -178,6 +188,8 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	g.balancer = bal
 	g.registry = reg
 	g.router = rtr
+	g.security = sec
+	g.tokenSaver = ts
 	g.northbound = nb
 	g.hub = hub
 	return g, nil
@@ -199,6 +211,9 @@ func (g *Gateway) Metrics() *observability.Metrics { return g.metrics }
 // active northbound sessions.
 func (g *Gateway) Notifier() *northbound.Hub { return g.hub }
 
+// TokenSaver returns the gateway's token-saver manager.
+func (g *Gateway) TokenSaver() *tokensaver.Manager { return g.tokenSaver }
+
 // SetOnReady registers a callback invoked once initial server probing completes.
 func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
 	g.onReady = fn
@@ -210,6 +225,12 @@ func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
 func (g *Gateway) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	if g.tokenSaver != nil {
+		if err := g.tokenSaver.Init(runCtx); err != nil {
+			g.logger.Warn("token saver init failed", "error", err)
+		}
+	}
 
 	// Keep reloads out until startup probing has populated the registry: a
 	// watcher is not started yet, but a manual ReloadNow call may already be
@@ -372,15 +393,31 @@ func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error 
 		return fmt.Errorf("reload config %q (version %d): %w", ev.Path, ev.Version, err)
 	}
 
+	if g.security != nil {
+		g.security.UpdateConfig(ev.Config)
+	}
+
 	diff := reload.DiffConfigs(g.cfg, ev.Config)
 	if diff.GatewayOnly {
-		// Gateway settings (protocol, listen, auth, optimization) require a
-		// restart, even when server changes are applied in the same reload.
-		// Log only changed field names, never their values.
-		g.logger.Info("restart required for changed gateway settings",
-			"changed_fields", changedGatewayFields(g.cfg.Gateway, ev.Config.Gateway))
+		changed := changedGatewayFields(g.cfg.Gateway, ev.Config.Gateway)
+		var restartFields []string
+		for _, f := range changed {
+			if f == "Security" {
+				g.logger.Info("gateway security policy hot-reloaded")
+				continue
+			}
+			restartFields = append(restartFields, f)
+		}
+		if len(restartFields) > 0 {
+			// Gateway settings (protocol, listen, auth, optimization) require a
+			// restart, even when server changes are applied in the same reload.
+			// Log only changed field names, never their values.
+			g.logger.Info("restart required for changed gateway settings",
+				"changed_fields", restartFields)
+		}
 	}
 	if !diff.HasServerChanges() {
+		g.cfg.Gateway.Security = ev.Config.Gateway.Security
 		return nil
 	}
 
