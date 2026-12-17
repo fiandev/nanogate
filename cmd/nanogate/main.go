@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -17,6 +18,18 @@ import (
 	"github.com/fiandev/nanogate/internal/observability"
 )
 
+var version = "dev"
+
+func resolveVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
+
 func main() {
 	cfgFlag := flag.String("config", "", "path to gateway config (default: ./nanogate.yaml, then configs/default.yaml)")
 	isVerbose := flag.Bool("verbose", false, "toggle verbose mode (true/false)")
@@ -24,8 +37,13 @@ func main() {
 	noReload := flag.Bool("no-reload", false, "disable hot-reload of config changes")
 	reloadInterval := flag.Duration("reload-interval", 500*time.Millisecond, "interval between config file checks (e.g. 500ms)")
 	reloadDebounce := flag.Duration("reload-debounce", 150*time.Millisecond, "debounce window for config reload events (e.g. 150ms)")
+	showVersion := flag.Bool("version", false, "print version and exit")
 
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("nanogate %s\n", resolveVersion())
+		return
+	}
 	logger, cleanup := observability.NewConfigurableLogger("info")
 
 	defer cleanup()

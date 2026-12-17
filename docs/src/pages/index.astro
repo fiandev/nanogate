@@ -1,5 +1,4 @@
 ---
-import { getLatestReleaseFromUrl } from "../lib/github";
 import { repository } from "../../package.json" with { type: "json" };
 
 const servers = [
@@ -87,9 +86,6 @@ const steps = [
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const link = (p: string) => `${base}${p}`;
-const version = await getLatestReleaseFromUrl(repository, process.env.GITHUB_TOKEN)
-  .then((release) => release.tag_name.replace(/^v/, ""))
-  .catch(() => "dev");
 
 ---
 
@@ -185,7 +181,7 @@ const version = await getLatestReleaseFromUrl(repository, process.env.GITHUB_TOK
         <div class="hero-copy">
           <a class="pill reveal" href={link('/installation/')}>
             <span class="pill-dot"></span>
-            v{version} Release
+            <span id="release-version" data-repo={repository}>Latest</span> Release
             <span class="pill-arrow">→</span>
           </a>
           <h1 class="reveal" style="--d:80ms">
@@ -445,6 +441,35 @@ const version = await getLatestReleaseFromUrl(repository, process.env.GITHUB_TOK
     </footer>
 
     <script>
+      import { getLatestReleaseFromUrl } from '../lib/github';
+
+      // Prefetch latest release version on client side
+      (async () => {
+        const el = document.getElementById('release-version');
+        if (!el) return;
+        const cacheKey = 'nanogate:latest-release-version';
+        try {
+          const cached = sessionStorage.getItem(cacheKey);
+          if (cached) {
+            el.textContent = `v${cached}`;
+            return;
+          }
+        } catch {}
+
+        const repo = el.dataset.repo;
+        if (!repo) return;
+        try {
+          const release = await getLatestReleaseFromUrl(repo);
+          const version = release.tag_name.replace(/^v/, '');
+          if (version) {
+            el.textContent = `v${version}`;
+            try {
+              sessionStorage.setItem(cacheKey, version);
+            } catch {}
+          }
+        } catch {}
+      })();
+
       // Reveal on scroll
       const io = new IntersectionObserver(
         (entries) => {

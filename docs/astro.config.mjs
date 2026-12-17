@@ -2,13 +2,7 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import pagePlugin from "@pelagornis/page";
-import { name, repository, author } from "./package.json" with { type: "json" };
-import { getLatestReleaseFromUrl } from "./src/lib/github";
-
-// Fall back gracefully so the docs still build offline / before the first release.
-const version = await getLatestReleaseFromUrl(repository, process.env.GITHUB_TOKEN)
-  .then((release) => release.tag_name.replace(/^v/, ""))
-  .catch(() => "dev");
+import { name, author } from "./package.json" with { type: "json" };
 
 export default defineConfig({
   integrations: [
@@ -20,6 +14,10 @@ export default defineConfig({
         {
           tag: 'script',
           attrs: { type: 'module', src: '/mermaid.js' },
+        },
+        {
+          tag: 'script',
+          attrs: { type: 'module', src: '/version.js' },
         },
         // Favicon & Manifest
         {
@@ -59,6 +57,10 @@ export default defineConfig({
           tag: 'script',
           attrs: { type: 'module', src: '/mermaid.js' },
         },
+        {
+          tag: 'script',
+          attrs: { type: 'module', src: '/version.js' },
+        },
         // Open Graph Image
         {
           tag: 'meta',
@@ -96,7 +98,7 @@ export default defineConfig({
             { href: "/reference/configuration/", label: "Reference" },
             { href: "/roadmap/", label: "Roadmap" },
           ],
-          footerText: `© ${new Date().getFullYear()} ${name} v${version} ~ ${author}`
+          footerText: `© ${new Date().getFullYear()} ${name} ~ ${author}`
         }),
       ],
       sidebar: [

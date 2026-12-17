@@ -8,31 +8,12 @@ NanoGate offers a wide range of installation methods; choose the one that suits 
 ## Requirements
 
 - **Prebuilt binaries / install script**: no runtime dependencies required
-- **`npx` / `npm`**: Node.js `18` or newer
 - **Building from source**: Go `1.27.1` or newer (see `go.mod`) and optional `Make`
 - **Child server runtimes**: whatever your configured `stdio` MCP servers require (for example Node.js/`npx`, `uvx`, `python3`, or Docker)
 
 ## Quick install
 
-### npx quick start
-
-Run NanoGate directly with `npx` without a global install:
-
-```sh
-npx -y @fiandev/nanogate --help
-npx -y @fiandev/nanogate -config nanogate.yaml
-```
-
-Or install the `nanogate` CLI globally:
-
-```sh
-npm install -g @fiandev/nanogate
-nanogate --help
-```
-
-On install or first run, `@fiandev/nanogate` downloads the matching prebuilt binary from the GitHub Release for that version and verifies its SHA-256 checksum against `checksums.txt`. Supported platforms: Linux, macOS, and Windows (`x64`/`amd64` and `arm64`).
-
-### quick installer (Linux and macOS)
+### Install script (Linux and macOS)
 
 ```sh
 curl -fsSL https://nanogate.fiandev.com/install | sh

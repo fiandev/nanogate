@@ -7,19 +7,7 @@ NanoGate is an **MCP Gateway** written in Go. It sits between your LLM client (C
 
 ## 1. Install or run NanoGate
 
-Run directly with `npx` (requires Node.js 18+, no global install):
-
-```sh
-npx -y @fiandev/nanogate --help
-```
-
-Or install globally via npm:
-
-```sh
-npm install -g @fiandev/nanogate
-```
-
-Or install the prebuilt binary on Linux and macOS:
+Install the prebuilt binary on Linux and macOS:
 
 ```sh
 curl -fsSL https://nanogate.fiandev.com/install | sh

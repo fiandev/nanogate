@@ -21,6 +21,7 @@ nanogate [flags]
 | `-no-reload` | `bool` | `false` | Disable config hot-reload (it is on by default). |
 | `-reload-interval` | `duration` | `500ms` | How often the config file is polled for changes. |
 | `-reload-debounce` | `duration` | `150ms` | How long a changed file hash must stay stable before a reload is applied. |
+| `-version` | `bool` | `false` | Print the NanoGate version and exit. |
 
 ## Examples
 
