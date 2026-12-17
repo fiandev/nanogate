@@ -20,6 +20,7 @@ graph TD
             Aggregator["Registry Aggregator & Namespacer<br/>(Handles ListTools, Collisions)"]
             Cache["Capability Schema Cache<br/>(Tools, Resources, Prompts)"]
             Router["Request Router & Dispatcher"]
+            TokenSaver["Token Saver & RTK Manager<br/>(Response Compaction)"]
         end
 
         subgraph OptimizationEngine ["RAM Optimization Engine"]
@@ -46,6 +47,7 @@ graph TD
     
     %% Execution Route
     NB_Adapter -->|"Tool Call / Execution"| Router
+    Router <--> TokenSaver
     Router --> ProcessPool
     ProcessPool <--> LazyLoader
     ProcessPool <--> IdlePruner
@@ -116,6 +118,7 @@ Because the two sides are independent, NanoGate performs **seamless protocol tra
 | `internal/router` | Handles `initialize`, `notifications/initialized`, `ping`, and `*/list` locally; rewrites namespaced parameters and forwards `tools/call`, `resources/read`, and `prompts/get`. |
 | `internal/child` | Manages child lifecycle states (`stopped`, `starting`, `running`, `failed`), singleflight lazy spawning, fault isolation, and idle stopping. |
 | `internal/optimize` | Runs the background idle `Reaper` and computes estimated RAM savings. |
+| `internal/tokensaver` | Manages `rtk` release auto-download (SHA-256 verified), enforces opt-in telemetry off (`RTK_TELEMETRY_DISABLED=1`), and compacts `tools/call` text payloads. |
 | `internal/transport/northbound` | Implements the client-facing `StdioServer` and `HTTPServer`. |
 | `internal/transport/southbound` | Implements `StdioClient` (NDJSON over pipes + curated env allowlist) and `HTTPClient` (JSON/SSE + `Mcp-Session-Id`). |
 | `internal/auth` | Constant-time Bearer token / `X-API-Key` HTTP middleware. |
@@ -124,13 +127,14 @@ Because the two sides are independent, NanoGate performs **seamless protocol tra
 ## Startup & Probing Lifecycle
 
 1. **Config & Env Loading**: NanoGate loads `.env` files (without overwriting existing process env vars), expands `${VAR}` in `nanogate.yaml`, and validates all server definitions.
-2. **Concurrent Probing**: `Gateway.Run` probes all configured `mcp_servers` concurrently:
+2. **Token Saver Init (Optional)**: When `gateway.optimization.token_saver.enabled` is `true`, `tokensaver.Manager.Init` resolves or auto-downloads the `rtk` release binary (verifying SHA-256 against `checksums.txt`), writes `[telemetry]\nenabled = false` to an isolated `config.toml`, and prepares `RTK_TELEMETRY_DISABLED=1` + `PATH` for `stdio` child processes.
+3. **Concurrent Probing**: `Gateway.Run` probes all configured `mcp_servers` concurrently:
    - Acquires a client (spawning `stdio` or connecting `http`), runs the MCP `initialize` + `notifications/initialized` handshake.
    - Queries `tools/list`, `resources/list`, and `prompts/list` (ignoring JSON-RPC `-32601` Method Not Found if a server doesn't implement resources or prompts).
    - Stores the returned capabilities in `registry.Registry`.
    - If `lazy_load` is `true` (default for `stdio`), immediately stops the child process (`stopIfIdle`) so it consumes zero RAM while idle.
-3. **Eager Children & Reaper**: `child.Manager.Start` launches the background `optimize.Reaper` and starts any servers configured with `lazy_load: false`.
-4. **Serving**: The northbound server starts accepting client requests until `SIGINT`, `SIGTERM`, or EOF.
+4. **Eager Children & Reaper**: `child.Manager.Start` launches the background `optimize.Reaper` and starts any servers configured with `lazy_load: false`.
+5. **Serving**: The northbound server starts accepting client requests until `SIGINT`, `SIGTERM`, or EOF.
 
 ## Request Flow
 
@@ -140,7 +144,8 @@ When an LLM client invokes a tool (for example `fs_read_file`):
 2. **Route & Strip Namespace**: `router.Router` looks up `fs_read_file` in `registry.Registry`, resolving it to server `local_filesystem` and original tool name `read_file`. It rewrites `params.name` to `read_file`.
 3. **Singleflight Acquire**: `child.Manager` checks the server's state. If `stopped` or `failed`, a single goroutine transitions it to `starting`, spawns the process, and completes the MCP handshake while any concurrent callers wait on `startDone`.
 4. **Forward & Stream**: `Call` or `CallStream` sends the request to the southbound client. In HTTP mode with `Accept: text/event-stream`, SSE chunks are flushed to the client without buffering.
-5. **Release & Metric**: `activeCalls` is decremented, `lastUsed` is updated, and per-child request count and latency are recorded in `observability.Metrics`.
+5. **Token Saving (Optional)**: When `token_saver` is enabled, `router.Router` compacts `tools/call` text content above `min_bytes` (stripping ANSI escape sequences and redundant whitespace) before returning the response.
+6. **Release & Metric**: `activeCalls` is decremented, `lastUsed` is updated, and per-child request count and latency are recorded in `observability.Metrics`.
 
 ## Fault Isolation
 
