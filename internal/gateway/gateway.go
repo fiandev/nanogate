@@ -24,6 +24,7 @@ import (
 	"github.com/fiandev/nanogate/internal/registry"
 	"github.com/fiandev/nanogate/internal/reload"
 	"github.com/fiandev/nanogate/internal/router"
+	"github.com/fiandev/nanogate/internal/security"
 	"github.com/fiandev/nanogate/internal/tokensaver"
 	"github.com/fiandev/nanogate/internal/transport/northbound"
 	"github.com/fiandev/nanogate/internal/transport/southbound"
@@ -98,6 +99,7 @@ type Gateway struct {
 	balancer   *pool.Balancer
 	registry   *registry.Registry
 	router     *router.Router
+	security   *security.Engine
 	tokenSaver *tokensaver.Manager
 	northbound runner
 	onReady    func([]ServerStatus)
@@ -164,6 +166,8 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	if cfg.Gateway.Optimization.TokenSaver.Enabled {
 		rtr.SetTokenSaver(ts)
 	}
+	sec := security.NewEngine(cfg)
+	rtr.SetSecurity(sec)
 	handler := routerHandler{router: rtr}
 	hub := northbound.NewHub(logger)
 
@@ -184,6 +188,7 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	g.balancer = bal
 	g.registry = reg
 	g.router = rtr
+	g.security = sec
 	g.tokenSaver = ts
 	g.northbound = nb
 	g.hub = hub
@@ -388,15 +393,31 @@ func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error 
 		return fmt.Errorf("reload config %q (version %d): %w", ev.Path, ev.Version, err)
 	}
 
+	if g.security != nil {
+		g.security.UpdateConfig(ev.Config)
+	}
+
 	diff := reload.DiffConfigs(g.cfg, ev.Config)
 	if diff.GatewayOnly {
-		// Gateway settings (protocol, listen, auth, optimization) require a
-		// restart, even when server changes are applied in the same reload.
-		// Log only changed field names, never their values.
-		g.logger.Info("restart required for changed gateway settings",
-			"changed_fields", changedGatewayFields(g.cfg.Gateway, ev.Config.Gateway))
+		changed := changedGatewayFields(g.cfg.Gateway, ev.Config.Gateway)
+		var restartFields []string
+		for _, f := range changed {
+			if f == "Security" {
+				g.logger.Info("gateway security policy hot-reloaded")
+				continue
+			}
+			restartFields = append(restartFields, f)
+		}
+		if len(restartFields) > 0 {
+			// Gateway settings (protocol, listen, auth, optimization) require a
+			// restart, even when server changes are applied in the same reload.
+			// Log only changed field names, never their values.
+			g.logger.Info("restart required for changed gateway settings",
+				"changed_fields", restartFields)
+		}
 	}
 	if !diff.HasServerChanges() {
+		g.cfg.Gateway.Security = ev.Config.Gateway.Security
 		return nil
 	}
 

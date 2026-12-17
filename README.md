@@ -14,6 +14,7 @@ Instead of keeping dozens of idle Node.js or Python MCP processes resident in me
 - **Automatic Namespacing**: Explicit `namespace_prefix` support plus automatic `<server_name>_` collision resolution, stripped transparently before forwarding to children.
 - **Fault Isolation**: A crashing or misbehaving child server only fails the in-flight request; NanoGate stays up and respawns the child on the next call.
 - **Token Saver Layer (`rtk`)**: Optional `tools/call` text compaction plus automatic `rtk` (`rtk-oss` / `rtk`) release binary download with SHA-256 verification, `PATH` injection for `stdio` children, and opt-in telemetry forced off (`RTK_TELEMETRY_DISABLED=1` and `config.toml`).
+- **Path-Based Tool Security**: Rule-based access control for `tools/call` and `resources/read` with 4 permits (`allow`, `ask`, `always-ask`, `deny`), global + per-server rules, hot-reload, and interactive MCP `elicitation/create` confirmation (falling back to `deny` if unsupported).
 - **Security by Default**: Constant-time Bearer / `X-API-Key` authentication for HTTP northbound, `.env` + `${ENV}` secret expansion, and a strict environment variable allowlist for `stdio` child processes.
 
 ## Quick Start

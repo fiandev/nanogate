@@ -1,6 +1,25 @@
 gateway:
   protocol: stdio
   # auth_token: "${GATEWAY_TOKEN}"
+  security:
+    enabled: true
+    default_permit: allow
+    ask_timeout_seconds: 60
+    rules:
+      - path: "/etc/**"
+        permit: deny
+      - path: "~/.ssh/**"
+        permit: deny
+      - path: "~/.aws/**"
+        permit: deny
+      - path: "~/.gnupg/**"
+        permit: deny
+      - path: "**/.env*"
+        permit: ask
+      - path: "/root/**"
+        permit: always-ask
+      - path: "/tmp/**"
+        permit: allow
   optimization:
     idle_timeout_seconds: 300
     token_saver:

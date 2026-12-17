@@ -76,3 +76,62 @@ Only a curated allowlist of system/desktop variables is inherited automatically:
 - `PLAYWRIGHT_BROWSERS_PATH`
 
 Any secret a specific `stdio` server needs must be explicitly granted in that server's `env:` block.
+
+### 4. Tool-Call Path Security (`allow`, `ask`, `always-ask`, `deny`)
+
+NanoGate can enforce path-based access control on `tools/call` and `resources/read` before any request reaches a downstream server. This prevents tools from reading or modifying sensitive files, folders, or paths.
+
+#### Permit Modes
+
+| Permit | Behavior |
+| --- | --- |
+| `allow` | Forwards the call immediately without prompting. |
+| `ask` | Prompts the user via MCP `elicitation/create` on first access. Once approved, the decision is cached for the active session (`sessionID` + `server` + `path`). |
+| `always-ask` | Prompts the user via MCP `elicitation/create` on **every** matching call without caching. |
+| `deny` | Blocks the call immediately and returns an error (`isError: true` for `tools/call`). |
+
+:::note
+If the connected client does not advertise the MCP `elicitation` capability (or declines/times out), both `ask` and `always-ask` automatically fall back to `deny`.
+:::
+
+#### Configuration (`nanogate.yaml`)
+
+Define global rules under `gateway.security` and optionally override them per server under `mcp_servers[].security`:
+
+```yaml
+gateway:
+  protocol: stdio
+  security:
+    enabled: true
+    default_permit: allow       # allow | ask | always-ask | deny
+    ask_timeout_seconds: 60     # elicitation timeout (default: 60)
+    rules:
+      - path: "/etc/**"
+        permit: deny
+      - path: "~/.ssh/**"
+        permit: deny
+      - path: "**/.env*"
+        permit: ask
+      - path: "/root/**"
+        permit: always-ask
+      - path: "/workspace/**"
+        permit: ask
+        tools: ["write_*", "delete_*"] # optional tool-name glob filter
+
+mcp_servers:
+  - name: local_filesystem
+    protocol: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp", "./"]
+    security:
+      default_permit: deny      # allowlist mode for this server
+      rules:
+        - path: "/tmp/**"
+          permit: allow
+```
+
+#### Evaluation & Normalization
+
+- **Path extraction & normalization**: NanoGate inspects path-like arguments (`path`, `file_path`, `dir`, `source`, `dest`, `uri`, arrays, and embedded path tokens in shell commands), expands `~`, resolves relative traversal (`../`), and resolves existing parent symlinks before matching.
+- **Rule precedence**: Server-specific rules are evaluated before global `gateway.security.rules`, followed by `default_permit`. When a single tool call references multiple paths, the most restrictive permit wins (`deny` > `always-ask` > `ask` > `allow`).
+- **Hot-reload**: Updating `gateway.security` or `mcp_servers[].security` in a watched `nanogate.yaml` applies immediately without restarting NanoGate.

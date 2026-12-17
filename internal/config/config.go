@@ -21,6 +21,37 @@ type Gateway struct {
 	Listen       string       `yaml:"listen"`     // for http
 	AuthToken    string       `yaml:"auth_token"` // Bearer/API key for http
 	Optimization Optimization `yaml:"optimization"`
+	Security     Security     `yaml:"security,omitempty"`
+}
+
+const (
+	PermitAllow     = "allow"
+	PermitAsk       = "ask"
+	PermitAlwaysAsk = "always-ask"
+	PermitDeny      = "deny"
+)
+
+// SecurityRule defines a path-based tool-calling permission rule.
+type SecurityRule struct {
+	Path   string   `yaml:"path"`
+	Permit string   `yaml:"permit"`          // allow | ask | always-ask | deny
+	Tools  []string `yaml:"tools,omitempty"` // optional tool name glob(s); empty matches all tools
+}
+
+// Security configures path-based access control for tool calls.
+type Security struct {
+	Enabled           *bool          `yaml:"enabled,omitempty"`
+	DefaultPermit     string         `yaml:"default_permit,omitempty"` // allow (default) | ask | always-ask | deny
+	AskTimeoutSeconds int            `yaml:"ask_timeout_seconds,omitempty"`
+	Rules             []SecurityRule `yaml:"rules,omitempty"`
+}
+
+// IsEnabled reports whether security enforcement is enabled.
+func (s Security) IsEnabled() bool {
+	if s.Enabled != nil {
+		return *s.Enabled
+	}
+	return len(s.Rules) > 0 || s.DefaultPermit != ""
 }
 
 type Optimization struct {
@@ -88,6 +119,7 @@ type Server struct {
 	LazyLoad        *bool             `yaml:"lazy_load"`          // default true for stdio
 	Strategy        string            `yaml:"strategy,omitempty"` // round_robin (default) | least_latency
 	HealthCheck     HealthCheck       `yaml:"health_check,omitempty"`
+	Security        Security          `yaml:"security,omitempty"`
 	Instances       []Instance        `yaml:"instances,omitempty"`
 }
 
@@ -240,6 +272,9 @@ func (c *Config) Validate() error {
 	if err := validateTokenSaver(&c.Gateway.Optimization.TokenSaver); err != nil {
 		return err
 	}
+	if err := validateSecurity("gateway.security", &c.Gateway.Security, true); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for i := range c.MCPServers {
 		s := &c.MCPServers[i]
@@ -262,6 +297,9 @@ func (c *Config) Validate() error {
 		}
 		if s.HealthCheck.IntervalSeconds < 0 {
 			return fmt.Errorf("server %s: health_check.interval_seconds must be >= 0", s.Name)
+		}
+		if err := validateSecurity(fmt.Sprintf("server %s.security", s.Name), &s.Security, false); err != nil {
+			return err
 		}
 
 		if len(s.Instances) == 0 {
@@ -326,6 +364,48 @@ func validateTokenSaver(ts *TokenSaver) error {
 		ts.TimeoutMs = 2000
 	}
 	return nil
+}
+
+func validateSecurity(scope string, sec *Security, isGateway bool) error {
+	if sec.AskTimeoutSeconds < 0 {
+		return fmt.Errorf("%s: ask_timeout_seconds must be >= 0", scope)
+	}
+	if dp := strings.ToLower(strings.TrimSpace(sec.DefaultPermit)); dp != "" {
+		if !isValidPermit(dp) {
+			return fmt.Errorf("%s: invalid default_permit %q (must be allow, ask, always-ask, or deny)", scope, sec.DefaultPermit)
+		}
+		sec.DefaultPermit = dp
+	} else if isGateway && sec.IsEnabled() {
+		sec.DefaultPermit = PermitAllow
+	}
+	if isGateway && sec.IsEnabled() && sec.AskTimeoutSeconds == 0 {
+		sec.AskTimeoutSeconds = 60
+	}
+	for i := range sec.Rules {
+		r := &sec.Rules[i]
+		r.Path = strings.TrimSpace(r.Path)
+		if r.Path == "" {
+			return fmt.Errorf("%s: rule[%d].path must not be empty", scope, i)
+		}
+		p := strings.ToLower(strings.TrimSpace(r.Permit))
+		if !isValidPermit(p) {
+			return fmt.Errorf("%s: rule[%d].permit %q is invalid (must be allow, ask, always-ask, or deny)", scope, i, r.Permit)
+		}
+		r.Permit = p
+		for j := range r.Tools {
+			r.Tools[j] = strings.TrimSpace(r.Tools[j])
+		}
+	}
+	return nil
+}
+
+func isValidPermit(p string) bool {
+	switch p {
+	case PermitAllow, PermitAsk, PermitAlwaysAsk, PermitDeny:
+		return true
+	default:
+		return false
+	}
 }
 
 func validateEndpoint(label string, s *Server) error {

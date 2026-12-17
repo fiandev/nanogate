@@ -11,6 +11,8 @@ import (
 	"github.com/fiandev/nanogate/internal/mcp"
 	"github.com/fiandev/nanogate/internal/observability"
 	"github.com/fiandev/nanogate/internal/registry"
+	"github.com/fiandev/nanogate/internal/security"
+	"github.com/fiandev/nanogate/internal/transport/northbound"
 )
 
 func resolveServerVersion() string {
@@ -38,12 +40,18 @@ type Router struct {
 	invoker    Invoker
 	metrics    *observability.Metrics
 	tokenSaver TokenSaver
+	security   *security.Engine
 	version    string
 }
 
 // SetTokenSaver attaches an optional TokenSaver to compact tools/call results.
 func (r *Router) SetTokenSaver(ts TokenSaver) {
 	r.tokenSaver = ts
+}
+
+// SetSecurity attaches a path-based security Engine to enforce tool/resource permissions.
+func (r *Router) SetSecurity(sec *security.Engine) {
+	r.security = sec
 }
 
 // New creates a Router wired to reg, invoker, and optional metrics.
@@ -173,6 +181,19 @@ func (r *Router) forwardCall(
 	fwdReq := req
 	fwdReq.Params = rewrittenParams
 
+	if r.security != nil && (req.Method == "tools/call" || req.Method == "resources/read") {
+		if err := r.checkSecurity(ctx, req.Method, server, original, rewrittenParams); err != nil {
+			r.record(server, time.Now(), err)
+			if req.Method == "tools/call" {
+				return r.respond(req.ID, mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{{Type: "text", Text: err.Error()}},
+				})
+			}
+			return *mcp.NewErrorResponse(req.ID, mcp.NewRPCError(-32001, err.Error())), nil
+		}
+	}
+
 	if r.invoker == nil {
 		return *mcp.NewErrorResponse(req.ID, mcp.NewInternalError("invoker not configured")), nil
 	}
@@ -216,4 +237,61 @@ func (r *Router) record(server string, start time.Time, err error) {
 	if r.metrics != nil {
 		r.metrics.RecordRequest(server, time.Since(start), err)
 	}
+}
+
+func (r *Router) checkSecurity(ctx context.Context, method, server, target string, params json.RawMessage) error {
+	var (
+		sessionID = "default"
+		asker     security.Asker
+	)
+	if el := northbound.ElicitorFromContext(ctx); el != nil {
+		if id := el.SessionID(); id != "" {
+			sessionID = id
+		}
+		if el.SupportsElicitation() {
+			asker = elicitorAsker{el: el}
+		}
+	}
+	return r.security.Check(ctx, sessionID, server, target, params, asker)
+}
+
+type elicitorAsker struct {
+	el northbound.Elicitor
+}
+
+func (a elicitorAsker) Ask(ctx context.Context, req security.AskRequest) (bool, error) {
+	mode := "this call"
+	if req.Permit == security.PermitAsk {
+		mode = "this session"
+	}
+	msg := fmt.Sprintf("Security confirmation (%s) for %s.%s accessing %v. Allow for %s?",
+		req.Permit, req.Server, req.Tool, req.Paths, mode)
+	res, err := a.el.Elicit(ctx, mcp.ElicitationCreateParams{
+		Message: msg,
+		RequestedSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"confirm": map[string]any{
+					"type":        "boolean",
+					"title":       "Allow access",
+					"description": fmt.Sprintf("Allow %s.%s to access %v", req.Server, req.Tool, req.Paths),
+					"default":     false,
+				},
+			},
+			"required": []string{"confirm"},
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	if res.Action != "accept" {
+		return false, nil
+	}
+	if len(res.Content) == 0 {
+		return true, nil
+	}
+	if v, ok := res.Content["confirm"].(bool); ok {
+		return v, nil
+	}
+	return true, nil
 }

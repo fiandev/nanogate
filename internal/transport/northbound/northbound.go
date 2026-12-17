@@ -2,12 +2,14 @@
 package northbound
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fiandev/nanogate/internal/mcp"
@@ -205,4 +207,120 @@ func buildResponse(req mcp.Request, resp mcp.Response, err error) mcp.Response {
 		resp.ID = req.ID
 	}
 	return resp
+}
+
+// Elicitor sends server-initiated "elicitation/create" requests to a connected
+// northbound client and awaits the client's response.
+type Elicitor interface {
+	SessionID() string
+	SupportsElicitation() bool
+	Elicit(ctx context.Context, params mcp.ElicitationCreateParams) (mcp.ElicitationCreateResult, error)
+}
+
+type elicitorCtxKey struct{}
+
+// WithElicitor attaches an Elicitor to ctx.
+func WithElicitor(ctx context.Context, e Elicitor) context.Context {
+	if e == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, elicitorCtxKey{}, e)
+}
+
+// ElicitorFromContext extracts the Elicitor from ctx, or nil if absent.
+func ElicitorFromContext(ctx context.Context) Elicitor {
+	if ctx == nil {
+		return nil
+	}
+	e, _ := ctx.Value(elicitorCtxKey{}).(Elicitor)
+	return e
+}
+
+// pendingRPC tracks server-to-client JSON-RPC requests awaiting a client response.
+type pendingRPC struct {
+	mu      sync.Mutex
+	seq     atomic.Uint64
+	waiters map[string]chan mcp.Response
+}
+
+func newPendingRPC() *pendingRPC {
+	return &pendingRPC{
+		waiters: make(map[string]chan mcp.Response),
+	}
+}
+
+func (p *pendingRPC) nextRequest(method string, params any) (mcp.Request, string, chan mcp.Response, error) {
+	rawParams, err := json.Marshal(params)
+	if err != nil {
+		return mcp.Request{}, "", nil, fmt.Errorf("marshal %s params: %w", method, err)
+	}
+	idNum := p.seq.Add(1)
+	rawID, _ := json.Marshal(fmt.Sprintf("ng-elicit-%d", idNum))
+	key := string(rawID)
+	ch := make(chan mcp.Response, 1)
+
+	p.mu.Lock()
+	p.waiters[key] = ch
+	p.mu.Unlock()
+
+	return mcp.Request{
+		JSONRPC: mcp.JSONRPCVersion,
+		ID:      rawID,
+		Method:  method,
+		Params:  rawParams,
+	}, key, ch, nil
+}
+
+func (p *pendingRPC) cancel(key string) {
+	p.mu.Lock()
+	delete(p.waiters, key)
+	p.mu.Unlock()
+}
+
+// resolve delivers a client JSON-RPC response to its waiting goroutine.
+// Returns true if a waiter matched resp.ID.
+func (p *pendingRPC) resolve(resp mcp.Response) bool {
+	if len(resp.ID) == 0 {
+		return false
+	}
+	key := string(bytes.TrimSpace(resp.ID))
+	p.mu.Lock()
+	ch, ok := p.waiters[key]
+	if ok {
+		delete(p.waiters, key)
+	}
+	p.mu.Unlock()
+	if !ok {
+		return false
+	}
+	ch <- resp
+	return true
+}
+
+func waitElicitation(ctx context.Context, p *pendingRPC, send func(mcp.Request) error, params mcp.ElicitationCreateParams) (mcp.ElicitationCreateResult, error) {
+	req, key, ch, err := p.nextRequest("elicitation/create", params)
+	if err != nil {
+		return mcp.ElicitationCreateResult{}, err
+	}
+	defer p.cancel(key)
+
+	if err := send(req); err != nil {
+		return mcp.ElicitationCreateResult{}, err
+	}
+
+	select {
+	case resp := <-ch:
+		if resp.Error != nil {
+			return mcp.ElicitationCreateResult{}, resp.Error
+		}
+		var res mcp.ElicitationCreateResult
+		if len(resp.Result) > 0 {
+			if err := json.Unmarshal(resp.Result, &res); err != nil {
+				return mcp.ElicitationCreateResult{}, fmt.Errorf("unmarshal elicitation result: %w", err)
+			}
+		}
+		return res, nil
+	case <-ctx.Done():
+		return mcp.ElicitationCreateResult{}, ctx.Err()
+	}
 }

@@ -323,3 +323,29 @@ type Capabilities struct {
 	Resources []Resource `json:"resources,omitempty"`
 	Prompts   []Prompt   `json:"prompts,omitempty"`
 }
+
+// ElicitationCreateParams is sent from server to client for "elicitation/create".
+type ElicitationCreateParams struct {
+	Message         string         `json:"message"`
+	RequestedSchema map[string]any `json:"requestedSchema"`
+}
+
+// ElicitationCreateResult is the client's response to "elicitation/create".
+type ElicitationCreateResult struct {
+	Action  string         `json:"action"` // "accept" | "decline" | "cancel"
+	Content map[string]any `json:"content,omitempty"`
+}
+
+// ClientSupportsElicitation inspects initialize params to check whether the
+// client advertised the "elicitation" capability.
+func ClientSupportsElicitation(rawParams json.RawMessage) bool {
+	if len(rawParams) == 0 {
+		return false
+	}
+	var p InitializeParams
+	if err := json.Unmarshal(rawParams, &p); err != nil {
+		return false
+	}
+	_, ok := p.Capabilities["elicitation"]
+	return ok
+}
