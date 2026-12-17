@@ -26,12 +26,24 @@ type Invoker interface {
 	CallStream(ctx context.Context, server string, req mcp.Request, emit func(json.RawMessage) error) error
 }
 
+// TokenSaver optionally compacts tool call results before returning them to
+// the northbound client.
+type TokenSaver interface {
+	CompactResult(ctx context.Context, toolName string, result json.RawMessage) json.RawMessage
+}
+
 // Router handles MCP JSON-RPC requests using cached capabilities and an Invoker.
 type Router struct {
-	registry *registry.Registry
-	invoker  Invoker
-	metrics  *observability.Metrics
-	version  string
+	registry   *registry.Registry
+	invoker    Invoker
+	metrics    *observability.Metrics
+	tokenSaver TokenSaver
+	version    string
+}
+
+// SetTokenSaver attaches an optional TokenSaver to compact tools/call results.
+func (r *Router) SetTokenSaver(ts TokenSaver) {
+	r.tokenSaver = ts
 }
 
 // New creates a Router wired to reg, invoker, and optional metrics.
@@ -193,6 +205,9 @@ func (r *Router) forwardCall(
 	}
 	if len(resp.ID) == 0 {
 		resp.ID = req.ID
+	}
+	if r.tokenSaver != nil && req.Method == "tools/call" && resp.Error == nil {
+		resp.Result = r.tokenSaver.CompactResult(ctx, original, resp.Result)
 	}
 	return resp, nil
 }

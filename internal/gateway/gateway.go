@@ -24,6 +24,7 @@ import (
 	"github.com/fiandev/nanogate/internal/registry"
 	"github.com/fiandev/nanogate/internal/reload"
 	"github.com/fiandev/nanogate/internal/router"
+	"github.com/fiandev/nanogate/internal/tokensaver"
 	"github.com/fiandev/nanogate/internal/transport/northbound"
 	"github.com/fiandev/nanogate/internal/transport/southbound"
 )
@@ -97,6 +98,7 @@ type Gateway struct {
 	balancer   *pool.Balancer
 	registry   *registry.Registry
 	router     *router.Router
+	tokenSaver *tokensaver.Manager
 	northbound runner
 	onReady    func([]ServerStatus)
 	hub        *northbound.Hub
@@ -142,8 +144,9 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	}
 
 	metrics := observability.NewMetrics()
+	ts := tokensaver.NewManager(cfg.Gateway.Optimization.TokenSaver, logger)
 	factory := func(srv config.Server) (child.Client, error) {
-		return southbound.NewClient(srv, logger)
+		return southbound.NewClientWithEnv(srv, logger, ts.ChildEnv(os.Getenv("PATH"))...)
 	}
 
 	mgr, err := child.NewManager(cfg, factory, metrics, logger)
@@ -158,6 +161,9 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 
 	reg := registry.New()
 	rtr := router.New(reg, bal, metrics)
+	if cfg.Gateway.Optimization.TokenSaver.Enabled {
+		rtr.SetTokenSaver(ts)
+	}
 	handler := routerHandler{router: rtr}
 	hub := northbound.NewHub(logger)
 
@@ -178,6 +184,7 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	g.balancer = bal
 	g.registry = reg
 	g.router = rtr
+	g.tokenSaver = ts
 	g.northbound = nb
 	g.hub = hub
 	return g, nil
@@ -199,6 +206,9 @@ func (g *Gateway) Metrics() *observability.Metrics { return g.metrics }
 // active northbound sessions.
 func (g *Gateway) Notifier() *northbound.Hub { return g.hub }
 
+// TokenSaver returns the gateway's token-saver manager.
+func (g *Gateway) TokenSaver() *tokensaver.Manager { return g.tokenSaver }
+
 // SetOnReady registers a callback invoked once initial server probing completes.
 func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
 	g.onReady = fn
@@ -210,6 +220,12 @@ func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
 func (g *Gateway) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	if g.tokenSaver != nil {
+		if err := g.tokenSaver.Init(runCtx); err != nil {
+			g.logger.Warn("token saver init failed", "error", err)
+		}
+	}
 
 	// Keep reloads out until startup probing has populated the registry: a
 	// watcher is not started yet, but a manual ReloadNow call may already be

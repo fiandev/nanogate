@@ -597,3 +597,39 @@ func TestRouterInitializeAdvertisesListChanged(t *testing.T) {
 		})
 	}
 }
+
+type fakeTokenSaver struct{}
+
+func (fakeTokenSaver) CompactResult(_ context.Context, _ string, _ json.RawMessage) json.RawMessage {
+	return json.RawMessage(`{"content":[{"type":"text","text":"compacted"}]}`)
+}
+
+func TestRouterTokenSaver(t *testing.T) {
+	inv := &fakeInvoker{
+		callFn: func(_ context.Context, _ string, _ mcp.Request) (mcp.Response, error) {
+			return mcp.Response{
+				JSONRPC: mcp.JSONRPCVersion,
+				Result:  json.RawMessage(`{"content":[{"type":"text","text":"verbose output"}]}`),
+			}, nil
+		},
+	}
+	r := New(setupTestRegistry(), inv, nil)
+	r.SetTokenSaver(fakeTokenSaver{})
+
+	req := mcp.Request{
+		JSONRPC: mcp.JSONRPCVersion,
+		ID:      json.RawMessage(`1`),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"echo","arguments":{}}`),
+	}
+	resp, err := r.Handle(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("Handle error: %v", err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error: %+v", resp.Error)
+	}
+	if string(resp.Result) != `{"content":[{"type":"text","text":"compacted"}]}` {
+		t.Fatalf("got %s, want compacted result", resp.Result)
+	}
+}

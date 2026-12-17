@@ -24,7 +24,30 @@ type Gateway struct {
 }
 
 type Optimization struct {
-	IdleTimeoutSeconds int `yaml:"idle_timeout_seconds"`
+	IdleTimeoutSeconds int        `yaml:"idle_timeout_seconds"`
+	TokenSaver         TokenSaver `yaml:"token_saver,omitempty"`
+}
+
+// TokenSaver configures optional response compaction and managed CLI token-saving tools (e.g. rtk).
+type TokenSaver struct {
+	Enabled      bool   `yaml:"enabled"`
+	Provider     string `yaml:"provider,omitempty"`      // "rtk" (default)
+	AutoDownload *bool  `yaml:"auto_download,omitempty"` // default true when enabled
+	Edition      string `yaml:"edition,omitempty"`       // "oss" (default, Apache-2.0) | "standard"
+	Version      string `yaml:"version,omitempty"`       // "latest" (default) or tag e.g. "v1.4.0"
+	BinaryPath   string `yaml:"binary_path,omitempty"`   // optional override path for rtk binary
+	ConfigDir    string `yaml:"config_dir,omitempty"`    // optional override dir for rtk config.toml
+	MinBytes     int    `yaml:"min_bytes,omitempty"`     // minimum text payload size in bytes (default 512)
+	TimeoutMs    int    `yaml:"timeout_ms,omitempty"`    // per-operation timeout in ms (default 2000)
+	Telemetry    bool   `yaml:"telemetry,omitempty"`     // must remain false; opt-in telemetry is always disabled
+}
+
+// IsAutoDownload reports whether missing token-saver binaries should be downloaded automatically.
+func (t TokenSaver) IsAutoDownload() bool {
+	if t.AutoDownload != nil {
+		return *t.AutoDownload
+	}
+	return t.Enabled
 }
 
 const (
@@ -214,6 +237,9 @@ func (c *Config) Validate() error {
 	if c.Gateway.Optimization.IdleTimeoutSeconds <= 0 {
 		c.Gateway.Optimization.IdleTimeoutSeconds = 300
 	}
+	if err := validateTokenSaver(&c.Gateway.Optimization.TokenSaver); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for i := range c.MCPServers {
 		s := &c.MCPServers[i]
@@ -261,6 +287,43 @@ func (c *Config) Validate() error {
 				s.Instances[j].LazyLoad = &t
 			}
 		}
+	}
+	return nil
+}
+
+func validateTokenSaver(ts *TokenSaver) error {
+	if !ts.Enabled {
+		return nil
+	}
+	if ts.Telemetry {
+		return errors.New("token_saver.telemetry must be false (opt-in telemetry is disabled by policy)")
+	}
+	switch strings.ToLower(strings.TrimSpace(ts.Provider)) {
+	case "", "rtk":
+		ts.Provider = "rtk"
+	default:
+		return fmt.Errorf("invalid token_saver.provider %q", ts.Provider)
+	}
+	switch strings.ToLower(strings.TrimSpace(ts.Edition)) {
+	case "", "oss":
+		ts.Edition = "oss"
+	case "standard":
+		ts.Edition = "standard"
+	default:
+		return fmt.Errorf("invalid token_saver.edition %q", ts.Edition)
+	}
+	if strings.TrimSpace(ts.Version) == "" {
+		ts.Version = "latest"
+	}
+	if ts.AutoDownload == nil {
+		t := true
+		ts.AutoDownload = &t
+	}
+	if ts.MinBytes <= 0 {
+		ts.MinBytes = 512
+	}
+	if ts.TimeoutMs <= 0 {
+		ts.TimeoutMs = 2000
 	}
 	return nil
 }
