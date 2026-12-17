@@ -7,10 +7,16 @@ NanoGate is an **MCP Gateway** written in Go. It sits between your LLM client (C
 
 ## 1. Install or run NanoGate
 
-Install the prebuilt binary on Linux and macOS:
+Install the prebuilt binary on Linux, macOS, or Windows (Git Bash):
 
 ```sh
 curl -fsSL https://nanogate.fiandev.com/install | sh
+```
+
+Or on Windows PowerShell:
+
+```powershell
+irm https://nanogate.fiandev.com/install.ps1 | iex
 ```
 
 Or build from source (requires Go 1.27.1 or newer):

@@ -13,7 +13,7 @@ NanoGate offers a wide range of installation methods; choose the one that suits 
 
 ## Quick install
 
-### Install script (Linux and macOS)
+### Install script (Linux, macOS, and Windows Git Bash)
 
 ```sh
 curl -fsSL https://nanogate.fiandev.com/install | sh
@@ -27,6 +27,14 @@ Pin a version or change the install directory (note: the variable goes on `sh`, 
 curl -fsSL https://nanogate.fiandev.com/install | NANOGATE_VERSION=0.1.0 sh
 curl -fsSL https://nanogate.fiandev.com/install | NANOGATE_BIN_DIR=~/.local/bin sh
 ```
+
+### PowerShell installer (Windows)
+
+```powershell
+irm https://nanogate.fiandev.com/install.ps1 | iex
+```
+
+This downloads the Windows `.zip` release (`amd64` or `arm64`), verifies its SHA-256 checksum against `checksums.txt`, installs `nanogate.exe` into `%LOCALAPPDATA%\Programs\nanogate\bin`, and adds it to your user `PATH`.
 
 ### Other distributions (Windows, RPM, Android, archives)
 
