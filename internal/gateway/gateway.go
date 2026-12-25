@@ -65,10 +65,21 @@ const (
 // northbound transport is built so injected stdio streams reach that server.
 type Option func(*Gateway)
 
+// WithConfigPath records the active nanogate.yaml path for built-in skills and
+// env var persistence, even when hot-reload watching is disabled.
+func WithConfigPath(path string) Option {
+	return func(g *Gateway) {
+		g.configPath = path
+	}
+}
+
 // WithConfigWatch enables hot-reload of path. Zero/negative interval and
 // debounce values fall back to the watcher defaults.
 func WithConfigWatch(path string, interval, debounce time.Duration) Option {
 	return func(g *Gateway) {
+		if path != "" {
+			g.configPath = path
+		}
 		g.watchPath = path
 		g.watchInterval = interval
 		g.watchDebounce = debounce
@@ -108,6 +119,7 @@ type Gateway struct {
 	stdioR io.Reader
 	stdioW io.Writer
 
+	configPath    string
 	watchPath     string
 	watchInterval time.Duration
 	watchDebounce time.Duration
@@ -192,6 +204,7 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	g.tokenSaver = ts
 	g.northbound = nb
 	g.hub = hub
+	g.registerBuiltins()
 	return g, nil
 }
 
