@@ -25,6 +25,7 @@ import (
 	"github.com/fiandev/nanogate/internal/reload"
 	"github.com/fiandev/nanogate/internal/router"
 	"github.com/fiandev/nanogate/internal/security"
+	"github.com/fiandev/nanogate/internal/skills"
 	"github.com/fiandev/nanogate/internal/tokensaver"
 	"github.com/fiandev/nanogate/internal/transport/northbound"
 	"github.com/fiandev/nanogate/internal/transport/southbound"
@@ -100,6 +101,14 @@ func WithStdio(r io.Reader, w io.Writer) Option {
 	}
 }
 
+// WithSkillsDir overrides the root directory used for skill quarantine, active
+// storage, snapshots, lockfile, revocations, and audit logs.
+func WithSkillsDir(dir string) Option {
+	return func(g *Gateway) {
+		g.skillsDir = dir
+	}
+}
+
 // Gateway wires configuration, child lifecycle management, capability registry,
 // request router, observability, and the northbound transport server.
 type Gateway struct {
@@ -111,6 +120,7 @@ type Gateway struct {
 	registry   *registry.Registry
 	router     *router.Router
 	security   *security.Engine
+	skills     *skills.Manager
 	tokenSaver *tokensaver.Manager
 	northbound runner
 	onReady    func([]ServerStatus)
@@ -119,6 +129,7 @@ type Gateway struct {
 	stdioR io.Reader
 	stdioW io.Writer
 
+	skillsDir     string
 	configPath    string
 	watchPath     string
 	watchInterval time.Duration
@@ -193,6 +204,12 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 		return nil, fmt.Errorf("unsupported protocol %q", cfg.Gateway.Protocol)
 	}
 
+	skillsDir := g.skillsDir
+	if skillsDir == "" {
+		skillsDir = skills.DefaultStateDir(g.effectiveConfigPath())
+	}
+	skillMgr := skills.NewManager(skillsDir, logger)
+
 	g.cfg = cfg
 	g.logger = logger
 	g.metrics = metrics
@@ -201,6 +218,7 @@ func NewWithOptions(cfg *config.Config, logger *slog.Logger, opts ...Option) (*G
 	g.registry = reg
 	g.router = rtr
 	g.security = sec
+	g.skills = skillMgr
 	g.tokenSaver = ts
 	g.northbound = nb
 	g.hub = hub
@@ -226,6 +244,9 @@ func (g *Gateway) Notifier() *northbound.Hub { return g.hub }
 
 // TokenSaver returns the gateway's token-saver manager.
 func (g *Gateway) TokenSaver() *tokensaver.Manager { return g.tokenSaver }
+
+// Skills returns the gateway's agent skill security manager.
+func (g *Gateway) Skills() *skills.Manager { return g.skills }
 
 // SetOnReady registers a callback invoked once initial server probing completes.
 func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
