@@ -500,6 +500,76 @@ func TestProbe(t *testing.T) {
 	}
 }
 
+func TestProbeAndCloseAlwaysStops(t *testing.T) {
+	tests := []struct {
+		name      string
+		callFn    func(context.Context, mcp.Request) (mcp.Response, error)
+		wantTools int
+		wantErr   bool
+	}{
+		{
+			name: "eager server stops immediately after ProbeAndClose",
+			callFn: func(_ context.Context, req mcp.Request) (mcp.Response, error) {
+				if req.Method == "tools/list" {
+					return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Result: json.RawMessage(`{"tools":[{"name":"open","inputSchema":{}}]}`)}, nil
+				}
+				return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Error: mcp.NewMethodNotFound(req.Method)}, nil
+			},
+			wantTools: 1,
+		},
+		{
+			name: "stops immediately on RPC error",
+			callFn: func(_ context.Context, req mcp.Request) (mcp.Response, error) {
+				return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Error: mcp.NewInternalError("boom")}, nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "stops immediately on invalid JSON result",
+			callFn: func(_ context.Context, req mcp.Request) (mcp.Response, error) {
+				if req.Method == "tools/list" {
+					return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Result: json.RawMessage(`{bad`)}, nil
+				}
+				return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Error: mcp.NewMethodNotFound(req.Method)}, nil
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(config.Server{
+				Name:     "eager",
+				Protocol: "stdio",
+				Command:  "echo",
+				LazyLoad: boolPtr(false),
+			})
+			fc := &fakeClient{callFn: tc.callFn}
+			mgr, err := NewManager(cfg, func(config.Server) (Client, error) {
+				return fc, nil
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer mgr.Close()
+
+			caps, err := mgr.ProbeAndClose(context.Background(), "eager")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ProbeAndClose err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if len(caps.Tools) != tc.wantTools {
+				t.Fatalf("tools = %d, want %d", len(caps.Tools), tc.wantTools)
+			}
+			if st, _ := mgr.State("eager"); st != StateStopped {
+				t.Fatalf("state after ProbeAndClose = %q, want stopped", st)
+			}
+			if fc.closes.Load() != 1 {
+				t.Fatalf("closes = %d, want 1", fc.closes.Load())
+			}
+		})
+	}
+}
+
 func TestProbeStartHonorsCallerContext(t *testing.T) {
 	tests := []struct {
 		name    string

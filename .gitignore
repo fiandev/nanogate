@@ -19,3 +19,4 @@ opencode.json
 
 .env*
 !.env.example
+.nanogate-tools.json

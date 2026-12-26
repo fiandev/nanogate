@@ -78,6 +78,11 @@ func (c *StdioClient) Start(ctx context.Context) error {
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, c.cfg.Command, c.cfg.Args...)
 	cmd.Env = mergeEnv(baseEnv(), serverEnv(c.cfg.Env), c.env)
+	prepareProcess(cmd)
+	cmd.Cancel = func() error {
+		return killProcessTree(cmd)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -276,6 +281,9 @@ func (c *StdioClient) Close() error {
 	}
 	if cancel != nil {
 		cancel()
+	}
+	if cmd != nil {
+		_ = killProcessTree(cmd)
 	}
 	c.wg.Wait()
 	if cmd != nil {

@@ -402,6 +402,17 @@ func (m *Manager) Notify(ctx context.Context, server string, notif mcp.Notificat
 // Probe spawns the server if needed, queries tools/list, resources/list, and
 // prompts/list (ignoring MethodNotFound), and stops it immediately if lazy_load is true.
 func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, error) {
+	return m.probe(ctx, server, false)
+}
+
+// ProbeAndClose spawns the server if needed, queries tools/list, resources/list,
+// and prompts/list (ignoring MethodNotFound), and immediately stops/kills the
+// subprocess regardless of lazy_load so no idle window or process stays open.
+func (m *Manager) ProbeAndClose(ctx context.Context, server string) (mcp.Capabilities, error) {
+	return m.probe(ctx, server, true)
+}
+
+func (m *Manager) probe(ctx context.Context, server string, forceClose bool) (mcp.Capabilities, error) {
 	e, ok := m.lookup(server)
 	if !ok {
 		return mcp.Capabilities{}, fmt.Errorf("unknown server %q", server)
@@ -410,6 +421,13 @@ func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, e
 	client, err := m.acquire(ctx, e)
 	if err != nil {
 		return mcp.Capabilities{}, err
+	}
+
+	releaseAndStop := func(callErr error) {
+		m.release(e, client, callErr)
+		if forceClose || e.cfg.IsLazyLoad() {
+			m.stopIfIdle(e)
+		}
 	}
 
 	var caps mcp.Capabilities
@@ -471,26 +489,23 @@ func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, e
 		resp, callErr := client.Call(ctx, req)
 		m.metrics.RecordRequest(server, time.Since(start), callErr)
 		if callErr != nil {
-			m.release(e, client, callErr)
+			releaseAndStop(callErr)
 			return mcp.Capabilities{}, fmt.Errorf("probe %s %s: %w", server, pm.method, callErr)
 		}
 		if resp.Error != nil {
 			if resp.Error.Code == mcp.MethodNotFound {
 				continue
 			}
-			m.release(e, client, nil)
+			releaseAndStop(nil)
 			return mcp.Capabilities{}, fmt.Errorf("probe %s %s: %w", server, pm.method, resp.Error)
 		}
 		if err := pm.parse(resp.Result); err != nil {
-			m.release(e, client, nil)
+			releaseAndStop(nil)
 			return mcp.Capabilities{}, fmt.Errorf("probe %s %s decode: %w", server, pm.method, err)
 		}
 	}
 
-	m.release(e, client, nil)
-	if e.cfg.IsLazyLoad() {
-		m.stopIfIdle(e)
-	}
+	releaseAndStop(nil)
 	return caps, nil
 }
 

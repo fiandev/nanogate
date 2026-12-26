@@ -142,6 +142,7 @@ func TestRenderStartup_FailedServers(t *testing.T) {
 		Executable: "nanogate",
 		Statuses: []ServerStatus{
 			{Name: "ok-srv", Protocol: "stdio", Ready: true, Tools: 3},
+			{Name: "cached-srv", Protocol: "stdio", Ready: true, Cached: true, Tools: 4},
 			{Name: "err-srv", Protocol: "stdio", Ready: false, Err: errors.New("spawn failed")},
 			{Name: "fail-srv", Protocol: "http", Ready: false},
 		},
@@ -150,6 +151,7 @@ func TestRenderStartup_FailedServers(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{
 		"ok-srv", "ready",
+		"cached-srv", "ready (cached)",
 		"err-srv", "error: spawn failed",
 		"fail-srv", "failed",
 	} {
