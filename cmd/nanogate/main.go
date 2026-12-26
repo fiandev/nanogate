@@ -53,7 +53,7 @@ func main() {
 	cfgPath := resolveConfigPath(*cfgFlag)
 	logger.Info("using config", "path", cfgPath)
 
-	for _, envPath := range envPaths(cfgPath) {
+	for _, envPath := range config.EnvPaths(cfgPath) {
 		if err := config.LoadDotEnv(envPath); err != nil {
 			fmt.Fprintln(os.Stderr, "env file error:", err)
 			os.Exit(1)
@@ -71,7 +71,7 @@ func main() {
 
 	var gw *gateway.Gateway
 	if *noReload {
-		gw, err = gateway.New(cfg, logger.Logger)
+		gw, err = gateway.NewWithOptions(cfg, logger.Logger, gateway.WithConfigPath(cfgPath))
 	} else {
 		gw, err = gateway.NewWithOptions(cfg, logger.Logger, gateway.WithConfigWatch(cfgPath, *reloadInterval, *reloadDebounce))
 	}
@@ -139,31 +139,6 @@ func resolveConfigPath(flagPath string) string {
 		}
 	}
 	return defaultConfig
-}
-
-func envPaths(cfgPath string) []string {
-	candidates := []string{
-		filepath.Join(filepath.Dir(cfgPath), ".env"),
-		".env",
-		config.DefaultEnvPath(),
-	}
-	seen := make(map[string]bool, len(candidates))
-	out := make([]string, 0, len(candidates))
-	for _, p := range candidates {
-		if p == "" {
-			continue
-		}
-		key := filepath.Clean(p)
-		if abs, err := filepath.Abs(key); err == nil {
-			key = abs
-		}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, p)
-	}
-	return out
 }
 
 func fileExists(p string) bool {

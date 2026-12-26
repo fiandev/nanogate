@@ -430,6 +430,9 @@ func (s *reloadSession) listTools(t *testing.T) map[string]bool {
 	}
 	out := make(map[string]bool, len(result.Tools))
 	for _, tool := range result.Tools {
+		if strings.HasPrefix(tool.Name, "nanogate_") {
+			continue
+		}
 		out[tool.Name] = true
 	}
 	return out

@@ -15,6 +15,8 @@ NanoGate is a lightweight Model Context Protocol (MCP) Gateway written in Go. It
 - **Fault Isolation**: A crashing or misbehaving child server only fails the in-flight request; NanoGate stays up and respawns the child on the next call.
 - **Token Saver Layer (`rtk`)**: Optional `tools/call` text compaction plus automatic `rtk` (`rtk-oss` / `rtk`) release binary download with SHA-256 verification, `PATH` injection for `stdio` children, and opt-in telemetry forced off (`RTK_TELEMETRY_DISABLED=1` and `config.toml`).
 - **Path-Based Tool Security**: Rule-based access control for `tools/call` and `resources/read` with 4 permits (`allow`, `ask`, `always-ask`, `deny`), global + per-server rules, hot-reload, and interactive MCP `elicitation/create` confirmation (falling back to `deny` if unsupported).
+- **Built-in MCP Setup & Secret Management**: Exposes a built-in `add-mcp` guide (`nanogate://skills/add-mcp`, prompt `nanogate_add_mcp`) and `nanogate_set_env` tool so agents can add servers and persist secrets (with MCP elicitation support and auto-reload) without ever seeing or editing `.env` directly.
+- **Secure Agent Skill Installation**: Built-in `nanogate_skill_*` tools treat agent skills as untrusted code—staging into quarantine, running structural static scans (run-on-install/run-on-load, `allowed-tools` wildcards, bundled `node_modules`, embedded binaries, encoded/compressed exec loaders, anti-forensics, undeclared capabilities), enforcing no auto-execution, pinning approvals to exact SHA-256 hashes in `skills.lock`, creating read-only snapshots with live integrity checks, checking local revocation lists, recording an append-only audit log, and supporting incident isolation.
 - **Security by Default**: Constant-time Bearer / `X-API-Key` authentication for HTTP northbound, `.env` + `${ENV}` secret expansion, and a strict environment variable allowlist for `stdio` child processes.
 
 ## Quick Start
@@ -62,6 +64,20 @@ mcp_servers:
 ```
 
 In `stdio` mode, NanoGate prints a startup summary (including a ready-to-paste `mcpServers` JSON snippet) to `stderr` and speaks JSON-RPC 2.0 over `stdin`/`stdout`.
+
+## Built-in Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `nanogate_set_env` | Persist/update an env var without exposing `.env` (supports MCP elicitation + auto-reload). |
+| `nanogate_skill_install` | Stage a skill into quarantine and run static security scanning without executing code. |
+| `nanogate_skill_approve` | Approve & activate a skill pinned to its exact SHA-256 `content_hash` (+ read-only snapshot). |
+| `nanogate_skill_list` | List skills with verdict, hash, revocation status, and live integrity status. |
+| `nanogate_skill_read` | Read an active skill file after verifying revocation and SHA-256 integrity. |
+| `nanogate_skill_isolate` | Disable a skill for incident response while preserving snapshot & audit logs. |
+| `nanogate_skill_remove` | Remove active/quarantined files while preserving audit history. |
+
+Built-in guides are exposed as resources (`nanogate://skills/add-mcp`, `nanogate://skills/install-skill`) and prompts (`nanogate_add_mcp`, `nanogate_install_skill`).
 
 ## Documentation
 
