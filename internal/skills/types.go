@@ -119,23 +119,23 @@ type Provenance struct {
 
 // ScanReport is the complete hash-bound static security analysis of a staged skill.
 type ScanReport struct {
-	SkillName       string         `json:"skill_name"`
-	QuarantineID    string         `json:"quarantine_id"`
-	ContentHash     string         `json:"content_hash"`
-	Verdict         Verdict        `json:"verdict"`
-	Findings        []Finding      `json:"findings,omitempty"`
-	Declared        Capabilities   `json:"declared_capabilities,omitempty"`
-	Detected        Capabilities   `json:"detected_capabilities,omitempty"`
-	Undeclared      Capabilities   `json:"undeclared_capabilities,omitempty"`
-	HumanSummary    []string       `json:"human_summary,omitempty"`
-	HasManifest     bool           `json:"has_manifest"`
-	HasAutoExecHint bool           `json:"has_auto_exec_hint"`
-	Revoked         bool           `json:"revoked"`
-	RevocationWhy   string         `json:"revocation_reason,omitempty"`
-	Provenance      Provenance     `json:"provenance,omitempty"`
-	UpdateDiff      *UpdateDiff    `json:"update_diff,omitempty"`
-	Files           []string       `json:"files,omitempty"`
-	ScannedAt       time.Time      `json:"scanned_at"`
+	SkillName       string       `json:"skill_name"`
+	QuarantineID    string       `json:"quarantine_id"`
+	ContentHash     string       `json:"content_hash"`
+	Verdict         Verdict      `json:"verdict"`
+	Findings        []Finding    `json:"findings,omitempty"`
+	Declared        Capabilities `json:"declared_capabilities,omitempty"`
+	Detected        Capabilities `json:"detected_capabilities,omitempty"`
+	Undeclared      Capabilities `json:"undeclared_capabilities,omitempty"`
+	HumanSummary    []string     `json:"human_summary,omitempty"`
+	HasManifest     bool         `json:"has_manifest"`
+	HasAutoExecHint bool         `json:"has_auto_exec_hint"`
+	Revoked         bool         `json:"revoked"`
+	RevocationWhy   string       `json:"revocation_reason,omitempty"`
+	Provenance      Provenance   `json:"provenance,omitempty"`
+	UpdateDiff      *UpdateDiff  `json:"update_diff,omitempty"`
+	Files           []string     `json:"files,omitempty"`
+	ScannedAt       time.Time    `json:"scanned_at"`
 }
 
 // LockEntry records the immutable, hash-pinned state of an installed or staged skill (F-04).

@@ -179,7 +179,7 @@ func TestSetEnvToolDirectAndElicitation(t *testing.T) {
 
 	secret := "super-secret-value-123"
 	rawCall, _ := json.Marshal(mcp.CallToolParams{
-		Name: SetEnvToolName,
+		Name:      SetEnvToolName,
 		Arguments: json.RawMessage(`{"key":"` + directKey + `","value":"` + secret + `"}`),
 	})
 	resp, err := gw.router.Handle(context.Background(), mcp.Request{

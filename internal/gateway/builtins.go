@@ -46,9 +46,9 @@ var setEnvInputSchema = json.RawMessage(`{
 }`)
 
 type setEnvArgs struct {
-	Key         string `json:"key"`
+	Key         string  `json:"key"`
 	Value       *string `json:"value,omitempty"`
-	Description string `json:"description,omitempty"`
+	Description string  `json:"description,omitempty"`
 }
 
 func (g *Gateway) effectiveConfigPath() string {
