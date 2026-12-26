@@ -31,11 +31,19 @@ cd nanogate
 make build
 ```
 
-This produces `bin/nanogate`.
+This produces `bin/nanogate-<version>` (replace `<version>` or use the installed `nanogate` binary).
 
 ### 2. Configure `nanogate.yaml`
 
-Copy `configs/default.yaml.example` to `nanogate.yaml` (gitignored) and customize your servers:
+The easiest way is to run the interactive setup & tutorial TUI:
+
+```sh
+nanogate wizard
+```
+
+It walks you through choosing `stdio` or `http` mode, adding MCP servers (with presets for Filesystem, Fetch, GitHub, or custom servers), saving secrets to `.env`, and prints a ready-to-paste client config.
+
+Or copy `configs/default.yaml.example` to `nanogate.yaml` (gitignored) and customize it manually:
 
 ```yaml
 gateway:
@@ -60,10 +68,19 @@ mcp_servers:
 ### 3. Run
 
 ```sh
-./bin/nanogate -config nanogate.yaml
+nanogate -config nanogate.yaml
 ```
 
 In `stdio` mode, NanoGate prints a startup summary (including a ready-to-paste `mcpServers` JSON snippet) to `stderr` and speaks JSON-RPC 2.0 over `stdin`/`stdout`.
+
+## CLI Commands
+
+| Command | Description |
+| --- | --- |
+| `nanogate` | Start the MCP gateway (defaults to `./nanogate.yaml`). |
+| `nanogate wizard` | Launch the interactive setup & tutorial TUI (`-config`, `-no-color`). |
+| `nanogate update` | Check GitHub Releases and self-update with SHA-256 verification (`-check`, `-version`, `-force`). |
+| `nanogate version` | Print the installed NanoGate version. |
 
 ## Built-in Tools
 

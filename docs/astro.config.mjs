@@ -8,7 +8,18 @@ export default defineConfig({
   integrations: [
     starlight({
       title: name,
-      description: 'A lightweight MCP Gateway that multiplexes many MCP servers behind one endpoint.',
+      description: 'One simple hub that connects all your AI tools without slowing down your computer.',
+      defaultLocale: 'root',
+      locales: {
+        root: {
+          label: 'English',
+          lang: 'en',
+        },
+        id: {
+          label: 'Bahasa Indonesia',
+          lang: 'id',
+        },
+      },
       favicon: '/assets/favicon-32x32.png', // Opsional: menimpa favicon SVG default Starlight
       head: [
         {
@@ -53,14 +64,6 @@ export default defineConfig({
             href: '/site.webmanifest',
           },
         },
-        {
-          tag: 'script',
-          attrs: { type: 'module', src: '/mermaid.js' },
-        },
-        {
-          tag: 'script',
-          attrs: { type: 'module', src: '/version.js' },
-        },
         // Open Graph Image
         {
           tag: 'meta',
@@ -104,6 +107,7 @@ export default defineConfig({
       sidebar: [
         {
           label: 'Start here',
+          translations: { id: 'Mulai di sini' },
           items: [
             { slug: 'getting-started' },
             { slug: 'installation' },
@@ -111,6 +115,7 @@ export default defineConfig({
         },
         {
           label: 'Concepts',
+          translations: { id: 'Konsep' },
           items: [
             { slug: 'concepts/architecture' },
             { slug: 'concepts/ram-optimization' },
@@ -119,6 +124,7 @@ export default defineConfig({
         },
         {
           label: 'Guides',
+          translations: { id: 'Panduan' },
           items: [
             { slug: 'guides/stdio-mode' },
             { slug: 'guides/http-mode' },
@@ -131,6 +137,7 @@ export default defineConfig({
         },
         {
           label: 'Reference',
+          translations: { id: 'Referensi' },
           items: [
             { slug: 'reference/configuration' },
             { slug: 'reference/cli' },

@@ -16,6 +16,8 @@ import (
 	"github.com/fiandev/nanogate/internal/config"
 	"github.com/fiandev/nanogate/internal/gateway"
 	"github.com/fiandev/nanogate/internal/observability"
+	"github.com/fiandev/nanogate/internal/updater"
+	"github.com/fiandev/nanogate/internal/wizard"
 )
 
 var version = "dev"
@@ -31,6 +33,18 @@ func resolveVersion() string {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "wizard":
+			os.Exit(runWizard(os.Args[2:]))
+		case "update":
+			os.Exit(runUpdate(os.Args[2:]))
+		case "version":
+			fmt.Printf("nanogate %s\n", resolveVersion())
+			return
+		}
+	}
+
 	cfgFlag := flag.String("config", "", "path to gateway config (default: ./nanogate.yaml, then configs/default.yaml)")
 	isVerbose := flag.Bool("verbose", false, "toggle verbose mode (true/false)")
 	quiet := flag.Bool("quiet", false, "suppress startup UI banner")
@@ -38,6 +52,16 @@ func main() {
 	reloadInterval := flag.Duration("reload-interval", 500*time.Millisecond, "interval between config file checks (e.g. 500ms)")
 	reloadDebounce := flag.Duration("reload-debounce", 150*time.Millisecond, "debounce window for config reload events (e.g. 150ms)")
 	showVersion := flag.Bool("version", false, "print version and exit")
+
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nanogate [command] [flags]\n\n")
+		fmt.Fprintf(os.Stderr, "Commands:\n")
+		fmt.Fprintf(os.Stderr, "  wizard    interactive setup & tutorial TUI\n")
+		fmt.Fprintf(os.Stderr, "  update    check for and install the latest release from GitHub\n")
+		fmt.Fprintf(os.Stderr, "  version   print version and exit\n\n")
+		fmt.Fprintf(os.Stderr, "Gateway flags:\n")
+		flag.PrintDefaults()
+	}
 
 	flag.Parse()
 	if *showVersion {
@@ -144,4 +168,91 @@ func resolveConfigPath(flagPath string) string {
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && !st.IsDir()
+}
+
+func runWizard(args []string) int {
+	fs := flag.NewFlagSet("wizard", flag.ContinueOnError)
+	cfgFlag := fs.String("config", "nanogate.yaml", "path to config file to create or update")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nanogate wizard [flags]\n\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	w := wizard.New(wizard.Options{
+		In:         os.Stdin,
+		Out:        os.Stdout,
+		ConfigPath: *cfgFlag,
+		Version:    resolveVersion(),
+		NoColor:    *noColor,
+	})
+	if err := w.Run(ctx); err != nil && err != context.Canceled {
+		fmt.Fprintln(os.Stderr, "wizard error:", err)
+		return 1
+	}
+	return 0
+}
+
+func runUpdate(args []string) int {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	checkOnly := fs.Bool("check", false, "check if an update is available without installing")
+	targetVer := fs.String("version", "latest", "target release version (e.g. 0.2.0 or latest)")
+	force := fs.Bool("force", false, "reinstall even if already on the target version")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nanogate update [flags]\n\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	curVer := resolveVersion()
+	u := updater.New()
+	u.UserAgent = "nanogate/" + curVer
+
+	fmt.Printf("Checking GitHub releases for %s (current: %s)...\n", updater.DefaultRepo, curVer)
+	res, err := u.Update(ctx, updater.Options{
+		CurrentVersion: curVer,
+		TargetVersion:  *targetVer,
+		CheckOnly:      *checkOnly,
+		Force:          *force,
+		Out:            os.Stdout,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "update error:", err)
+		return 1
+	}
+
+	if *checkOnly {
+		if res.UpToDate {
+			fmt.Printf("nanogate is up to date (%s).\n", res.LatestVersion)
+		} else {
+			fmt.Printf("Update available: %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.ReleaseURL)
+			fmt.Println("Run `nanogate update` to install.")
+		}
+		return 0
+	}
+
+	if !res.Updated {
+		fmt.Printf("nanogate is already up to date (%s).\n", res.LatestVersion)
+		return 0
+	}
+
+	fmt.Printf("Updated nanogate %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.ExecutablePath)
+	return 0
 }
