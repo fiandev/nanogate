@@ -125,6 +125,7 @@ export default defineConfig({
             { slug: 'guides/adding-servers' },
             { slug: 'guides/environments' },
             { slug: 'guides/security' },
+            { slug: 'guides/skills' },
             { slug: 'guides/troubleshooting' },
           ],
         },

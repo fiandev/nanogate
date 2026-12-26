@@ -135,3 +135,17 @@ mcp_servers:
 - **Path extraction & normalization**: NanoGate inspects path-like arguments (`path`, `file_path`, `dir`, `source`, `dest`, `uri`, arrays, and embedded path tokens in shell commands), expands `~`, resolves relative traversal (`../`), and resolves existing parent symlinks before matching.
 - **Rule precedence**: Server-specific rules are evaluated before global `gateway.security.rules`, followed by `default_permit`. When a single tool call references multiple paths, the most restrictive permit wins (`deny` > `always-ask` > `ask` > `allow`).
 - **Hot-reload**: Updating `gateway.security` or `mcp_servers[].security` in a watched `nanogate.yaml` applies immediately without restarting NanoGate.
+
+### 5. Agent Skill Installation Security
+
+NanoGate treats every agent skill as **untrusted code**, not plain documentation. When installing skills through the built-in `nanogate_skill_*` tools, NanoGate enforces defense-in-depth controls modeled against malicious skill campaigns (such as LeaderboardCoup):
+
+- **Quarantine & Structural Static Scanning**: Newly staged skills enter `quarantine/` first and are scanned without executing any code. Detection uses structural rules (not filenames) covering run-on-install directives, run-on-load `!` commands, overbroad `allowed-tools`, bundled `node_modules/`, embedded executables (ELF/PE/Mach-O), compressed/encoded blobs paired with dynamic execution, self-overwriting/anti-forensics code, hardcoded ephemeral hosts, and dangerous capability combinations.
+- **Capability Manifests & Diffs**: Actual capabilities (filesystem paths, network domains, spawned commands, env vars) are extracted and compared against optional declared manifests (`skill.manifest.json/yaml` or `SKILL.md` front matter). Undeclared capabilities raise high-severity findings.
+- **No Auto-Execution**: Installing, loading, or reading a skill never runs its scripts. `SKILL.md` directives and `allowed-tools` are treated as untrusted requests, and reads include a security notice when auto-execution hints exist.
+- **Immutable SHA-256 Pinning & `skills.lock`**: Approvals are strictly pinned to the exact directory SHA-256 `content_hash`. Re-scanning occurs at approval time to prevent TOCTOU swaps. Updates are treated as fresh installs with file and capability diffs.
+- **Read-Only Snapshots & Live Integrity Checks**: Approved skills are snapshotted read-only (`0500`/`0400`) outside the active directory before activation. Every `list` and `read` verifies the live active directory hash and marks tampered skills disabled while keeping the snapshot as evidence.
+- **Revocation List & Append-Only Audit Log**: A local `revocations.json` can revoke skills by exact SHA-256 hash or structural rule-ID combinations. All lifecycle events are recorded in `audit.jsonl` outside active skill directories.
+- **Incident Isolation**: `nanogate_skill_isolate` immediately disables a skill, preserves its snapshot and audit history, and returns exposed capabilities plus recovery steps.
+
+See [Installing Agent Skills](/guides/skills/) for the full workflow, tool reference, and state directory layout.

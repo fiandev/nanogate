@@ -67,3 +67,16 @@ NanoGate validates `mcp_servers` at startup and exits with a descriptive error i
 - `protocol` is not `stdio` or `http`
 - A `stdio` server is missing `command`, or has an empty/whitespace key in `env`
 - An `http` server is missing `url`, or has an empty/whitespace key in `headers` or `cookies`
+
+## Built-in `add-mcp` Skill & `nanogate_set_env`
+
+NanoGate exposes built-in MCP primitives so connected agents can register new downstream servers and manage secrets safely without touching `.env` directly:
+
+| Primitive | Name / URI | Purpose |
+| --- | --- | --- |
+| Resource | `nanogate://skills/add-mcp` | Markdown guide pointing to the active `nanogate.yaml` path and setup rules. |
+| Prompt | `nanogate_add_mcp` | Loads the same setup guide as a prompt message. |
+| Tool | `nanogate_set_env` | Validates and persists an env var into NanoGate's `.env` file (without exposing its path), updates the running process environment, and triggers hot-reload when enabled. |
+
+- When the client supports MCP `elicitation/create`, agents can omit `value` in `nanogate_set_env` and NanoGate will prompt the user interactively.
+- NanoGate also advertises these instructions in the MCP `initialize` response (`instructions` field).
