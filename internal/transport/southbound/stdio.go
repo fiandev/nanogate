@@ -292,19 +292,19 @@ func (c *StdioClient) Close() error {
 	if cmd != nil {
 		descendants = snapshotProcessTree(cmd)
 	}
+	if cmd != nil {
+		_ = terminateProcessTree(cmd, descendants...)
+	}
 	if stdin != nil {
 		_ = stdin.Close()
 	}
-	if cmd != nil {
-		_ = terminateProcessTree(cmd, descendants...)
-		if readersDone != nil {
-			timer := time.NewTimer(gracefulStopTimeout)
-			select {
-			case <-readersDone:
-			case <-timer.C:
-			}
-			timer.Stop()
+	if cmd != nil && readersDone != nil {
+		timer := time.NewTimer(gracefulStopTimeout)
+		select {
+		case <-readersDone:
+		case <-timer.C:
 		}
+		timer.Stop()
 	}
 	if cancel != nil {
 		cancel()

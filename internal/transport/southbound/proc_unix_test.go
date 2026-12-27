@@ -24,6 +24,7 @@ read -r line
 id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"tree","version":"1.0"}}}\n' "$id"
 while read -r _; do :; done
+sleep 5
 `
 	cfg := config.Server{
 		Name:     "tree",
@@ -97,6 +98,7 @@ read -r line
 id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"term","version":"1.0"}}}\n' "$id"
 while read -r _; do :; done
+sleep 5
 `
 	cfg := config.Server{
 		Name:     "term",
@@ -199,6 +201,7 @@ read -r line
 id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"pgid","version":"1.0"}}}\n' "$id"
 while read -r _; do :; done
+sleep 5
 `
 	cfg := config.Server{
 		Name:     "pgid",

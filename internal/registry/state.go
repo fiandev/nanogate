@@ -77,6 +77,18 @@ func (st *ToolsState) Get(s config.Server) (mcp.Capabilities, bool) {
 	return cloneCapabilities(entry.Caps), true
 }
 
+// GetCached returns cached capabilities for name without checking the config hash.
+func (st *ToolsState) GetCached(name string) (mcp.Capabilities, bool) {
+	if st == nil || st.Servers == nil {
+		return mcp.Capabilities{}, false
+	}
+	entry, ok := st.Servers[name]
+	if !ok {
+		return mcp.Capabilities{}, false
+	}
+	return cloneCapabilities(entry.Caps), true
+}
+
 // Set stores a detached copy of caps for s.
 func (st *ToolsState) Set(s config.Server, caps mcp.Capabilities, now time.Time) {
 	if st.Servers == nil {
