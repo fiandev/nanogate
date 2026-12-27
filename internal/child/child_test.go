@@ -452,6 +452,22 @@ func TestProbe(t *testing.T) {
 			wantState: StateStopped,
 		},
 		{
+			name: "ignores RPC error for optional resources/prompts",
+			lazy: true,
+			callFn: func(_ context.Context, req mcp.Request) (mcp.Response, error) {
+				switch req.Method {
+				case "tools/list":
+					return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Result: json.RawMessage(`{"tools":[{"name":"ping","inputSchema":{}}]}`)}, nil
+				case "prompts/list":
+					return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Error: &mcp.RPCError{Code: -32000, Message: "Prompts List error"}}, nil
+				default:
+					return mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Error: &mcp.RPCError{Code: -32000, Message: "Resources List error"}}, nil
+				}
+			},
+			wantTools: 1,
+			wantState: StateStopped,
+		},
+		{
 			name: "eager server stays running after Probe",
 			lazy: false,
 			callFn: func(_ context.Context, req mcp.Request) (mcp.Response, error) {

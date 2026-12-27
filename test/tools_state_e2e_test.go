@@ -136,3 +136,95 @@ mcp_servers:
 		t.Fatalf("after first tools/call: spawnCount = %d, want 2", got)
 	}
 }
+
+func TestE2EToolsRefreshPartialFailureExitsZero(t *testing.T) {
+	t.Setenv("NANOGATE_TEST_HELPER", "1")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "alpha.spawns")
+	cfgPath := filepath.Join(dir, "nanogate.yaml")
+	statePath := registry.DefaultToolsStatePath(cfgPath)
+
+	binPath := filepath.Join(dir, "nanogate")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../cmd/nanogate")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build nanogate: %v\n%s", err, out)
+	}
+
+	cfgYAML := fmt.Sprintf(`gateway:
+  protocol: http
+  listen: "%s"
+  auth_token: "tok"
+  optimization:
+    idle_timeout_seconds: 60
+
+mcp_servers:
+  - name: alpha
+    protocol: stdio
+    command: "env"
+    args: ["NANOGATE_TEST_HELPER=1", %q, "-test.run=^TestHelperMCPServer$", "--", "alpha", %q, "-"]
+  - name: offline
+    protocol: http
+    url: "http://127.0.0.1:1/mcp"
+`, freeAddr(t), os.Args[0], marker)
+
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	refreshCmd := exec.Command(binPath, "tools", "refresh", "-config", cfgPath, "-timeout", "2s")
+	out, err := refreshCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("nanogate tools refresh should exit 0 on partial failure, got %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "alpha") || !strings.Contains(string(out), "offline") {
+		t.Fatalf("unexpected tools refresh output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "tools refresh completed with errors") {
+		t.Fatalf("expected error summary on stderr, got:\n%s", out)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("expected tools state file at %s: %v", statePath, err)
+	}
+}
+
+func TestE2EToolsRefreshVerboseLogs(t *testing.T) {
+	t.Setenv("NANOGATE_TEST_HELPER", "1")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "alpha.spawns")
+	cfgPath := filepath.Join(dir, "nanogate.yaml")
+
+	binPath := filepath.Join(dir, "nanogate")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../cmd/nanogate")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build nanogate: %v\n%s", err, out)
+	}
+
+	cfgYAML := fmt.Sprintf(`gateway:
+  protocol: http
+  listen: "%s"
+  auth_token: "tok"
+  optimization:
+    idle_timeout_seconds: 60
+
+mcp_servers:
+  - name: alpha
+    protocol: stdio
+    command: "env"
+    args: ["NANOGATE_TEST_HELPER=1", %q, "-test.run=^TestHelperMCPServer$", "--", "alpha", %q, "-"]
+`, freeAddr(t), os.Args[0], marker)
+
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	refreshCmd := exec.Command(binPath, "tools", "refresh", "-config", cfgPath, "-verbose")
+	out, err := refreshCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("nanogate tools refresh -verbose failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{"using config", "starting tools refresh", "refreshing server", "probe starting", "probe call", "refreshed server", "tools refresh complete"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("expected verbose output to contain %q, got:\n%s", want, out)
+		}
+	}
+}

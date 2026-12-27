@@ -288,6 +288,7 @@ func runToolsRefresh(args []string) int {
 	serverFlag := fs.String("server", "", "refresh only the named MCP server")
 	timeoutFlag := fs.Duration("timeout", 30*time.Second, "per-server probe timeout")
 	concurrencyFlag := fs.Int("concurrency", 8, "max parallel goroutines for refreshing MCP servers")
+	verboseFlag := fs.Bool("verbose", false, "print step-by-step logs to stderr")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: nanogate tools refresh [flags]\n\n")
 		fs.PrintDefaults()
@@ -315,7 +316,8 @@ func runToolsRefresh(args []string) int {
 
 	logger, cleanup := observability.NewConfigurableLogger("warn")
 	defer cleanup()
-	logger.SetQuiet(true)
+	logger.SetQuiet(!*verboseFlag)
+	logger.Info("using config", "path", cfgPath)
 
 	opts := []gateway.Option{gateway.WithConfigPath(cfgPath)}
 	if *stateFlag != "" {
@@ -361,7 +363,6 @@ func runToolsRefresh(args []string) int {
 
 	if refreshErr != nil {
 		fmt.Fprintln(os.Stderr, "tools refresh completed with errors:", refreshErr)
-		return 1
 	}
 	return 0
 }

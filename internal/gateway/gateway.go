@@ -781,6 +781,7 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 	statePath := g.effectiveToolsStatePath()
 	var state *registry.ToolsState
 	if statePath != "" {
+		g.logger.Info("loading tools state", "path", statePath)
 		state = g.loadToolsState(statePath)
 	}
 
@@ -788,6 +789,7 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 	results := make([]mcp.Capabilities, len(targets))
 	okFlags := make([]bool, len(targets))
 
+	refreshStart := time.Now()
 	if len(targets) > 0 {
 		workers := opts.Concurrency
 		if workers <= 0 {
@@ -796,6 +798,11 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 		if len(targets) < workers {
 			workers = len(targets)
 		}
+		g.logger.Info("starting tools refresh",
+			"servers", len(targets),
+			"workers", workers,
+			"timeout", timeout.String(),
+		)
 		jobs := make(chan int, len(targets))
 		var wg sync.WaitGroup
 		for w := 0; w < workers; w++ {
@@ -811,14 +818,24 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 					if err := ctx.Err(); err != nil {
 						st.Err = err
 						statuses[i] = st
+						g.logger.Warn("refresh server canceled", "server", s.Name, "error", err)
 						continue
 					}
+					start := time.Now()
+					g.logger.Info("refreshing server", "server", s.Name, "protocol", s.Protocol)
 					probeCtx, cancel := context.WithTimeout(ctx, timeout)
 					caps, err := g.probeLogicalServerForceClose(probeCtx, s)
 					cancel()
+					durMs := time.Since(start).Milliseconds()
 					if err != nil {
 						st.Err = err
 						statuses[i] = st
+						g.logger.Warn("refresh server failed",
+							"server", s.Name,
+							"protocol", s.Protocol,
+							"duration_ms", durMs,
+							"error", err,
+						)
 						continue
 					}
 					results[i] = caps
@@ -828,6 +845,14 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 					st.Resources = len(caps.Resources)
 					st.Prompts = len(caps.Prompts)
 					statuses[i] = st
+					g.logger.Info("refreshed server",
+						"server", s.Name,
+						"protocol", s.Protocol,
+						"tools", st.Tools,
+						"resources", st.Resources,
+						"prompts", st.Prompts,
+						"duration_ms", durMs,
+					)
 				}
 			}()
 		}
@@ -839,8 +864,9 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 	}
 
 	var (
-		errs  []error
-		dirty bool
+		errs    []error
+		dirty   bool
+		okCount int
 	)
 	now := time.Now()
 	for i, s := range targets {
@@ -848,6 +874,7 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 			errs = append(errs, fmt.Errorf("refresh server %s: %w", s.Name, statuses[i].Err))
 			continue
 		}
+		okCount++
 		g.registry.SetServer(s.Name, s.NamespacePrefix, results[i])
 		if state != nil {
 			state.Set(s, results[i], now)
@@ -860,9 +887,18 @@ func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]Serv
 		if dirty || pruned || len(targets) == 0 {
 			if err := registry.SaveToolsState(statePath, state); err != nil {
 				errs = append(errs, fmt.Errorf("save tools state %q: %w", statePath, err))
+			} else {
+				g.logger.Info("saved tools state", "path", statePath, "servers", len(state.Servers), "pruned", pruned)
 			}
 		}
 	}
+
+	g.logger.Info("tools refresh complete",
+		"total", len(targets),
+		"ok", okCount,
+		"failed", len(targets)-okCount,
+		"duration_ms", time.Since(refreshStart).Milliseconds(),
+	)
 
 	if g.hub != nil && dirty {
 		for _, method := range []string{
