@@ -463,3 +463,109 @@ func TestGatewayRefreshToolsRunsConcurrently(t *testing.T) {
 		t.Fatalf("registered tools = %d, want 4", got)
 	}
 }
+
+func TestGatewayStartupWithoutStateAndReloadForceClose(t *testing.T) {
+	eagerFalse := false
+	cfg := &config.Config{
+		Gateway: config.Gateway{
+			Protocol:     "stdio",
+			Optimization: config.Optimization{IdleTimeoutSeconds: 60},
+		},
+		MCPServers: []config.Server{
+			{Name: "alpha", Protocol: "stdio", Command: "alpha-bin", LazyLoad: &eagerFalse},
+		},
+	}
+	capsByServer := map[string]mcp.Capabilities{
+		"alpha": {Tools: []mcp.Tool{{Name: "a_tool", InputSchema: json.RawMessage(`{}`)}}},
+		"beta":  {Tools: []mcp.Tool{{Name: "b_tool", InputSchema: json.RawMessage(`{}`)}}},
+	}
+
+	var mu sync.Mutex
+	counts := map[string]int{}
+	closes := map[string]*atomic.Int32{}
+	// Empty configPath disables on-disk tools state persistence.
+	gw := newToolsStateTestGateway(t, cfg, "", counts, &mu, closes, capsByServer)
+
+	gw.SetOnReady(func([]ServerStatus) {
+		mu.Lock()
+		defer mu.Unlock()
+		if closes["alpha"].Load() != 1 {
+			t.Errorf("expected alpha closed immediately after startup probe without state file, closes=%d", closes["alpha"].Load())
+		}
+		if st, _ := gw.Manager().State("alpha"); st != child.StateStopped {
+			t.Errorf("expected alpha state stopped after startup probe, got %q", st)
+		}
+	})
+	if err := gw.Run(context.Background()); err != nil {
+		t.Fatalf("gw.Run: %v", err)
+	}
+
+	// On hot-reload, adding a server with lazy_load:false must also force-close after probe.
+	gwReload := newToolsStateTestGateway(t, cfg, "", counts, &mu, closes, capsByServer)
+	defer gwReload.Manager().Close()
+	nextCfg := &config.Config{
+		Gateway: cfg.Gateway,
+		MCPServers: []config.Server{
+			cfg.MCPServers[0],
+			{Name: "beta", Protocol: "stdio", Command: "beta-bin", LazyLoad: &eagerFalse},
+		},
+	}
+	if err := gwReload.applyReload(context.Background(), reload.Event{Path: "nanogate.yaml", Config: nextCfg}); err != nil {
+		t.Fatalf("applyReload add beta: %v", err)
+	}
+	if st, _ := gwReload.Manager().State("beta"); st != child.StateStopped {
+		t.Fatalf("expected beta state stopped after reload probe, got %q", st)
+	}
+	if closes["beta"].Load() != 1 {
+		t.Fatalf("expected beta closed immediately after reload probe, closes=%d", closes["beta"].Load())
+	}
+}
+
+func TestGatewayExistingStateSkipsAllStartupProbesUntilReloadOrRefresh(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "nanogate.yaml")
+	statePath := registry.DefaultToolsStatePath(cfgPath)
+
+	// Seed state file with old config for alpha (no beta yet).
+	oldAlpha := config.Server{Name: "alpha", Protocol: "stdio", Command: "old-alpha-bin"}
+	st := registry.NewToolsState()
+	st.Set(oldAlpha, mcp.Capabilities{
+		Tools: []mcp.Tool{{Name: "cached_tool", InputSchema: json.RawMessage(`{}`)}},
+	}, time.Now())
+	if err := registry.SaveToolsState(statePath, st); err != nil {
+		t.Fatalf("SaveToolsState: %v", err)
+	}
+
+	// Config now has modified alpha (different command/hash) and a brand new beta.
+	cfg := &config.Config{
+		Gateway: config.Gateway{
+			Protocol:     "stdio",
+			Optimization: config.Optimization{IdleTimeoutSeconds: 60},
+		},
+		MCPServers: []config.Server{
+			{Name: "alpha", Protocol: "stdio", Command: "new-alpha-bin"},
+			{Name: "beta", Protocol: "stdio", Command: "beta-bin"},
+		},
+	}
+	capsByServer := map[string]mcp.Capabilities{
+		"alpha": {Tools: []mcp.Tool{{Name: "fresh_alpha", InputSchema: json.RawMessage(`{}`)}}},
+		"beta":  {Tools: []mcp.Tool{{Name: "fresh_beta", InputSchema: json.RawMessage(`{}`)}}},
+	}
+
+	var mu sync.Mutex
+	counts := map[string]int{}
+	closes := map[string]*atomic.Int32{}
+	gw := newToolsStateTestGateway(t, cfg, cfgPath, counts, &mu, closes, capsByServer)
+	if err := gw.Run(context.Background()); err != nil {
+		t.Fatalf("gw.Run: %v", err)
+	}
+
+	// Neither alpha (changed hash) nor beta (missing from state) should spawn on startup!
+	if counts["alpha"] != 0 || counts["beta"] != 0 {
+		t.Fatalf("expected 0 spawns when .nanogate-tools.json exists, got %v", counts)
+	}
+	tools := gw.Registry().ListTools()
+	if len(tools) != 1 || tools[0].Name != "cached_tool" {
+		t.Fatalf("expected only cached_tool from state file, got %+v", tools)
+	}
+}

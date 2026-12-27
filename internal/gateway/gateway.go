@@ -297,82 +297,114 @@ func (g *Gateway) Run(ctx context.Context) error {
 	statePath := g.effectiveToolsStatePath()
 
 	var (
-		state   *registry.ToolsState
-		stateMu sync.Mutex
-		dirty   bool
+		state           *registry.ToolsState
+		stateFileExists bool
+		stateMu         sync.Mutex
+		dirty           bool
 	)
 	if statePath != "" {
-		state = g.loadToolsState(statePath)
+		if info, err := os.Stat(statePath); err == nil && !info.IsDir() && info.Size() > 0 {
+			if loaded, loadErr := registry.LoadToolsState(statePath); loadErr == nil {
+				state = loaded
+				stateFileExists = true
+			} else {
+				g.logger.Warn("failed to load tools state; starting fresh", "path", statePath, "error", loadErr)
+				state = registry.NewToolsState()
+			}
+		} else {
+			state = registry.NewToolsState()
+		}
 	}
 
 	statuses := make([]ServerStatus, len(servers))
-	var wg sync.WaitGroup
+	var toProbe []int
 	for i, srv := range servers {
-		wg.Add(1)
-		go func(idx int, s config.Server) {
-			defer wg.Done()
-			st := ServerStatus{
-				Name:     s.Name,
-				Protocol: s.Protocol,
+		st := ServerStatus{
+			Name:     srv.Name,
+			Protocol: srv.Protocol,
+		}
+		if stateFileExists {
+			if cachedCaps, ok := state.GetCached(srv.Name); ok {
+				g.registry.SetServer(srv.Name, srv.NamespacePrefix, cachedCaps)
+				g.logger.Info("child loaded from tools state",
+					"server", srv.Name,
+					"tools", len(cachedCaps.Tools),
+					"resources", len(cachedCaps.Resources),
+					"prompts", len(cachedCaps.Prompts),
+				)
+				st.Ready = true
+				st.Cached = true
+				st.Tools = len(cachedCaps.Tools)
+				st.Resources = len(cachedCaps.Resources)
+				st.Prompts = len(cachedCaps.Prompts)
+			} else {
+				g.logger.Info("child skipped on startup; not in tools state",
+					"server", srv.Name,
+					"hint", "run `nanogate tools refresh` or hot-reload config",
+				)
 			}
-			if state != nil {
-				stateMu.Lock()
-				cachedCaps, ok := state.Get(s)
-				stateMu.Unlock()
-				if ok {
-					g.registry.SetServer(s.Name, s.NamespacePrefix, cachedCaps)
-					g.logger.Info("child loaded from tools state",
+			statuses[i] = st
+			continue
+		}
+		statuses[i] = st
+		toProbe = append(toProbe, i)
+	}
+
+	if len(toProbe) > 0 {
+		workers := maxProbeWorkers
+		if len(toProbe) < workers {
+			workers = len(toProbe)
+		}
+		jobs := make(chan int, len(toProbe))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					s := servers[idx]
+					st := statuses[idx]
+					if err := ctx.Err(); err != nil {
+						st.Err = err
+						statuses[idx] = st
+						continue
+					}
+					probeCtx, probeCancel := context.WithTimeout(ctx, defaultRefreshTimeout)
+					caps, err := g.probeLogicalServerForceClose(probeCtx, s)
+					probeCancel()
+					if err != nil {
+						g.logger.Warn("child probe failed", "server", s.Name, "error", err)
+						st.Err = err
+						statuses[idx] = st
+						continue
+					}
+					g.registry.SetServer(s.Name, s.NamespacePrefix, caps)
+					if state != nil {
+						stateMu.Lock()
+						state.Set(s, caps, time.Now())
+						dirty = true
+						stateMu.Unlock()
+					}
+					g.logger.Info("child probed",
 						"server", s.Name,
-						"tools", len(cachedCaps.Tools),
-						"resources", len(cachedCaps.Resources),
-						"prompts", len(cachedCaps.Prompts),
+						"tools", len(caps.Tools),
+						"resources", len(caps.Resources),
+						"prompts", len(caps.Prompts),
 					)
 					st.Ready = true
-					st.Cached = true
-					st.Tools = len(cachedCaps.Tools)
-					st.Resources = len(cachedCaps.Resources)
-					st.Prompts = len(cachedCaps.Prompts)
+					st.Tools = len(caps.Tools)
+					st.Resources = len(caps.Resources)
+					st.Prompts = len(caps.Prompts)
 					statuses[idx] = st
-					return
 				}
-			}
-
-			var (
-				caps mcp.Capabilities
-				err  error
-			)
-			if statePath != "" {
-				caps, err = g.probeLogicalServerForceClose(ctx, s)
-			} else {
-				caps, err = g.probeLogicalServer(ctx, s)
-			}
-			if err != nil {
-				g.logger.Warn("child probe failed", "server", s.Name, "error", err)
-				st.Err = err
-				statuses[idx] = st
-				return
-			}
-			g.registry.SetServer(s.Name, s.NamespacePrefix, caps)
-			if state != nil {
-				stateMu.Lock()
-				state.Set(s, caps, time.Now())
-				dirty = true
-				stateMu.Unlock()
-			}
-			g.logger.Info("child probed",
-				"server", s.Name,
-				"tools", len(caps.Tools),
-				"resources", len(caps.Resources),
-				"prompts", len(caps.Prompts),
-			)
-			st.Ready = true
-			st.Tools = len(caps.Tools)
-			st.Resources = len(caps.Resources)
-			st.Prompts = len(caps.Prompts)
-			statuses[idx] = st
-		}(i, srv)
+			}()
+		}
+		for _, idx := range toProbe {
+			jobs <- idx
+		}
+		close(jobs)
+		wg.Wait()
 	}
-	wg.Wait()
 	if state != nil && (dirty || state.Prune(servers)) {
 		if err := registry.SaveToolsState(statePath, state); err != nil {
 			g.logger.Warn("failed to save tools state", "path", statePath, "error", err)
@@ -964,31 +996,13 @@ func (g *Gateway) syncToolsStateAfterReload(outcomes []reloadOutcome, active []c
 	}
 }
 
-// probeLogicalServer probes instances of srv in order until one succeeds,
-// returning a single capability set for the logical server.
-func (g *Gateway) probeLogicalServer(ctx context.Context, srv config.Server) (mcp.Capabilities, error) {
-	return g.probeLogicalServerWithClose(ctx, srv, false)
-}
-
 // probeLogicalServerForceClose probes instances of srv and immediately stops
 // each spawned subprocess regardless of lazy_load.
 func (g *Gateway) probeLogicalServerForceClose(ctx context.Context, srv config.Server) (mcp.Capabilities, error) {
-	return g.probeLogicalServerWithClose(ctx, srv, true)
-}
-
-func (g *Gateway) probeLogicalServerWithClose(ctx context.Context, srv config.Server, forceClose bool) (mcp.Capabilities, error) {
 	instances := srv.ResolvedInstances()
 	var errs []error
 	for _, inst := range instances {
-		var (
-			caps mcp.Capabilities
-			err  error
-		)
-		if forceClose {
-			caps, err = g.manager.ProbeAndClose(ctx, inst.Name)
-		} else {
-			caps, err = g.manager.Probe(ctx, inst.Name)
-		}
+		caps, err := g.manager.ProbeAndClose(ctx, inst.Name)
 		if err == nil {
 			return caps, nil
 		}
@@ -1091,7 +1105,7 @@ func (g *Gateway) probeChange(ctx, runCtx context.Context, out *reloadOutcome) {
 	)
 	var probeErrs []error
 	for _, inst := range probeTargets {
-		caps, err = g.manager.Probe(probeCtx, inst.Name)
+		caps, err = g.manager.ProbeAndClose(probeCtx, inst.Name)
 		if err == nil {
 			break
 		}
