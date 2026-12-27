@@ -107,8 +107,8 @@ mcp_servers:
 				if srv.Cookies["session"] != "sess-xyz" {
 					t.Fatalf("srv.Cookies[session] = %q, want sess-xyz", srv.Cookies["session"])
 				}
-				if srv.IsLazyLoad() {
-					t.Fatal("http server IsLazyLoad() = true, want false")
+				if !srv.IsLazyLoad() {
+					t.Fatal("http server IsLazyLoad() = false, want true")
 				}
 			},
 		},
@@ -475,7 +475,7 @@ mcp_servers:
 				if insts[1].Name != "math/b" || len(insts[1].Args) != 1 || insts[1].Args[0] != "--fast" {
 					t.Fatalf("unexpected insts[1]: %+v", insts[1])
 				}
-				if insts[2].Name != "math/c" || insts[2].Protocol != "http" || insts[2].URL != "https://math-c.internal/mcp" || insts[2].IsLazyLoad() {
+				if insts[2].Name != "math/c" || insts[2].Protocol != "http" || insts[2].URL != "https://math-c.internal/mcp" || !insts[2].IsLazyLoad() {
 					t.Fatalf("unexpected insts[2]: %+v", insts[2])
 				}
 			},

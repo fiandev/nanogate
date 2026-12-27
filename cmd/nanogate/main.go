@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/fiandev/nanogate/internal/cli"
@@ -39,6 +40,8 @@ func main() {
 			os.Exit(runWizard(os.Args[2:]))
 		case "update":
 			os.Exit(runUpdate(os.Args[2:]))
+		case "tools":
+			os.Exit(runTools(os.Args[2:]))
 		case "version":
 			fmt.Printf("nanogate %s\n", resolveVersion())
 			return
@@ -56,6 +59,7 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: nanogate [command] [flags]\n\n")
 		fmt.Fprintf(os.Stderr, "Commands:\n")
+		fmt.Fprintf(os.Stderr, "  tools     manage cached MCP tool state (e.g. tools refresh)\n")
 		fmt.Fprintf(os.Stderr, "  wizard    interactive setup & tutorial TUI\n")
 		fmt.Fprintf(os.Stderr, "  update    check for and install the latest release from GitHub\n")
 		fmt.Fprintf(os.Stderr, "  version   print version and exit\n\n")
@@ -112,6 +116,7 @@ func main() {
 					Name:      s.Name,
 					Protocol:  s.Protocol,
 					Ready:     s.Ready,
+					Cached:    s.Cached,
 					Tools:     s.Tools,
 					Resources: s.Resources,
 					Prompts:   s.Prompts,
@@ -254,5 +259,110 @@ func runUpdate(args []string) int {
 	}
 
 	fmt.Printf("Updated nanogate %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.ExecutablePath)
+	return 0
+}
+
+func runTools(args []string) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprintf(os.Stderr, "Usage: nanogate tools <subcommand> [flags]\n\n")
+		fmt.Fprintf(os.Stderr, "Subcommands:\n")
+		fmt.Fprintf(os.Stderr, "  refresh   fetch tools from configured MCP servers, save state, and kill subprocesses immediately\n")
+		if len(args) == 0 {
+			return 2
+		}
+		return 0
+	}
+	switch args[0] {
+	case "refresh":
+		return runToolsRefresh(args[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown tools subcommand %q (expected: refresh)\n", args[0])
+		return 2
+	}
+}
+
+func runToolsRefresh(args []string) int {
+	fs := flag.NewFlagSet("tools refresh", flag.ContinueOnError)
+	cfgFlag := fs.String("config", "", "path to gateway config (default: ./nanogate.yaml, then configs/default.yaml)")
+	stateFlag := fs.String("state", "", "path to tools state file (default: <config-dir>/.nanogate-tools.json)")
+	serverFlag := fs.String("server", "", "refresh only the named MCP server")
+	timeoutFlag := fs.Duration("timeout", 30*time.Second, "per-server probe timeout")
+	concurrencyFlag := fs.Int("concurrency", 8, "max parallel goroutines for refreshing MCP servers")
+	verboseFlag := fs.Bool("verbose", false, "print step-by-step logs to stderr")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nanogate tools refresh [flags]\n\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	cfgPath := resolveConfigPath(*cfgFlag)
+	for _, envPath := range config.EnvPaths(cfgPath) {
+		if err := config.LoadDotEnv(envPath); err != nil {
+			fmt.Fprintln(os.Stderr, "env file error:", err)
+			return 1
+		}
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config error:", err)
+		return 1
+	}
+
+	logger, cleanup := observability.NewConfigurableLogger("warn")
+	defer cleanup()
+	logger.SetQuiet(!*verboseFlag)
+	logger.Info("using config", "path", cfgPath)
+
+	opts := []gateway.Option{gateway.WithConfigPath(cfgPath)}
+	if *stateFlag != "" {
+		opts = append(opts, gateway.WithToolsStatePath(*stateFlag))
+	}
+
+	gw, err := gateway.NewWithOptions(cfg, logger.Logger, opts...)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gateway init error:", err)
+		return 1
+	}
+	defer func() { _ = gw.Manager().Close() }()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	statuses, refreshErr := gw.RefreshTools(ctx, gateway.RefreshOptions{
+		Server:      *serverFlag,
+		Timeout:     *timeoutFlag,
+		Concurrency: *concurrencyFlag,
+	})
+	if len(statuses) == 0 && refreshErr != nil {
+		fmt.Fprintln(os.Stderr, "tools refresh error:", refreshErr)
+		return 1
+	}
+
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SERVER\tPROTOCOL\tSTATUS\tTOOLS\tRESOURCES\tPROMPTS")
+	for _, s := range statuses {
+		status := "ok"
+		if !s.Ready {
+			if s.Err != nil {
+				status = "error: " + s.Err.Error()
+			} else {
+				status = "failed"
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\n",
+			s.Name, s.Protocol, status, s.Tools, s.Resources, s.Prompts)
+	}
+	_ = tw.Flush()
+	fmt.Printf("\nTools state saved to %s\n", gw.ToolsStatePath())
+
+	if refreshErr != nil {
+		fmt.Fprintln(os.Stderr, "tools refresh completed with errors:", refreshErr)
+	}
 	return 0
 }

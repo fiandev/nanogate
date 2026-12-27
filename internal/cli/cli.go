@@ -19,6 +19,7 @@ type ServerStatus struct {
 	Name      string
 	Protocol  string
 	Ready     bool
+	Cached    bool
 	Tools     int
 	Resources int
 	Prompts   int
@@ -62,6 +63,9 @@ func RenderStartup(w io.Writer, info StartupInfo) {
 		fmt.Fprintln(tw, "  SERVER\tPROTOCOL\tSTATUS\tTOOLS\tRESOURCES\tPROMPTS")
 		for _, s := range info.Statuses {
 			status := "ready"
+			if s.Ready && s.Cached {
+				status = "ready (cached)"
+			}
 			if !s.Ready {
 				if s.Err != nil {
 					status = "error: " + s.Err.Error()

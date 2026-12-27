@@ -48,6 +48,7 @@ type ServerStatus struct {
 	Name      string
 	Protocol  string
 	Ready     bool
+	Cached    bool
 	Tools     int
 	Resources int
 	Prompts   int
@@ -109,6 +110,15 @@ func WithSkillsDir(dir string) Option {
 	}
 }
 
+// WithToolsStatePath overrides the path used to persist discovered MCP tools,
+// resources, and prompts across gateway runs. When unset, it defaults to
+// registry.DefaultToolsStatePath(configPath).
+func WithToolsStatePath(path string) Option {
+	return func(g *Gateway) {
+		g.toolsStatePath = path
+	}
+}
+
 // Gateway wires configuration, child lifecycle management, capability registry,
 // request router, observability, and the northbound transport server.
 type Gateway struct {
@@ -129,11 +139,12 @@ type Gateway struct {
 	stdioR io.Reader
 	stdioW io.Writer
 
-	skillsDir     string
-	configPath    string
-	watchPath     string
-	watchInterval time.Duration
-	watchDebounce time.Duration
+	skillsDir      string
+	toolsStatePath string
+	configPath     string
+	watchPath      string
+	watchInterval  time.Duration
+	watchDebounce  time.Duration
 
 	// reloadMu serializes reloads and guards cfg/runCtx across Run, watcher
 	// emissions and manual ReloadNow calls.
@@ -248,6 +259,17 @@ func (g *Gateway) TokenSaver() *tokensaver.Manager { return g.tokenSaver }
 // Skills returns the gateway's agent skill security manager.
 func (g *Gateway) Skills() *skills.Manager { return g.skills }
 
+// ToolsStatePath returns the effective path where cached MCP tools are persisted,
+// or empty string when persistence is disabled.
+func (g *Gateway) ToolsStatePath() string { return g.effectiveToolsStatePath() }
+
+func (g *Gateway) effectiveToolsStatePath() string {
+	if g.toolsStatePath != "" {
+		return g.toolsStatePath
+	}
+	return registry.DefaultToolsStatePath(g.effectiveConfigPath())
+}
+
 // SetOnReady registers a callback invoked once initial server probing completes.
 func (g *Gateway) SetOnReady(fn func([]ServerStatus)) {
 	g.onReady = fn
@@ -272,6 +294,16 @@ func (g *Gateway) Run(ctx context.Context) error {
 	g.reloadMu.Lock()
 	g.runCtx = runCtx
 	servers := slices.Clone(g.cfg.MCPServers)
+	statePath := g.effectiveToolsStatePath()
+
+	var (
+		state   *registry.ToolsState
+		stateMu sync.Mutex
+		dirty   bool
+	)
+	if statePath != "" {
+		state = g.loadToolsState(statePath)
+	}
 
 	statuses := make([]ServerStatus, len(servers))
 	var wg sync.WaitGroup
@@ -283,7 +315,37 @@ func (g *Gateway) Run(ctx context.Context) error {
 				Name:     s.Name,
 				Protocol: s.Protocol,
 			}
-			caps, err := g.probeLogicalServer(ctx, s)
+			if state != nil {
+				stateMu.Lock()
+				cachedCaps, ok := state.Get(s)
+				stateMu.Unlock()
+				if ok {
+					g.registry.SetServer(s.Name, s.NamespacePrefix, cachedCaps)
+					g.logger.Info("child loaded from tools state",
+						"server", s.Name,
+						"tools", len(cachedCaps.Tools),
+						"resources", len(cachedCaps.Resources),
+						"prompts", len(cachedCaps.Prompts),
+					)
+					st.Ready = true
+					st.Cached = true
+					st.Tools = len(cachedCaps.Tools)
+					st.Resources = len(cachedCaps.Resources)
+					st.Prompts = len(cachedCaps.Prompts)
+					statuses[idx] = st
+					return
+				}
+			}
+
+			var (
+				caps mcp.Capabilities
+				err  error
+			)
+			if statePath != "" {
+				caps, err = g.probeLogicalServerForceClose(ctx, s)
+			} else {
+				caps, err = g.probeLogicalServer(ctx, s)
+			}
 			if err != nil {
 				g.logger.Warn("child probe failed", "server", s.Name, "error", err)
 				st.Err = err
@@ -291,6 +353,12 @@ func (g *Gateway) Run(ctx context.Context) error {
 				return
 			}
 			g.registry.SetServer(s.Name, s.NamespacePrefix, caps)
+			if state != nil {
+				stateMu.Lock()
+				state.Set(s, caps, time.Now())
+				dirty = true
+				stateMu.Unlock()
+			}
 			g.logger.Info("child probed",
 				"server", s.Name,
 				"tools", len(caps.Tools),
@@ -305,6 +373,13 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}(i, srv)
 	}
 	wg.Wait()
+	if state != nil && (dirty || state.Prune(servers)) {
+		if err := registry.SaveToolsState(statePath, state); err != nil {
+			g.logger.Warn("failed to save tools state", "path", statePath, "error", err)
+		} else {
+			g.logger.Info("saved tools state", "path", statePath, "servers", len(state.Servers))
+		}
+	}
 	g.reloadMu.Unlock()
 
 	if ctx.Err() != nil {
@@ -643,6 +718,7 @@ func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error 
 		appendApplied(s.Name)
 	}
 	g.cfg = &next
+	g.syncToolsStateAfterReload(outcomes, next.MCPServers)
 
 	success := len(errs) == 0
 	g.metrics.RecordReload(success, added, updated, removed)
@@ -657,13 +733,262 @@ func (g *Gateway) applyReloadLocked(ctx context.Context, ev reload.Event) error 
 	return nil
 }
 
+// RefreshOptions customizes RefreshTools.
+type RefreshOptions struct {
+	// Server restricts refreshing to a single named server when non-empty.
+	Server string
+	// Timeout bounds each individual server probe. Defaults to 30s when <= 0.
+	Timeout time.Duration
+	// Concurrency bounds how many servers are probed in parallel goroutines.
+	// Defaults to maxProbeWorkers (8) when <= 0, capped at len(targets).
+	Concurrency int
+}
+
+const defaultRefreshTimeout = 30 * time.Second
+
+// RefreshTools probes configured downstream MCP servers (or only opts.Server)
+// concurrently using a bounded goroutine pool, immediately stops/kills each
+// spawned subprocess after reading its capabilities, updates the in-memory
+// registry, and persists the merged tools state to disk when configured.
+func (g *Gateway) RefreshTools(ctx context.Context, opts RefreshOptions) ([]ServerStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultRefreshTimeout
+	}
+
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	allServers := slices.Clone(g.cfg.MCPServers)
+	targets := allServers
+	if opts.Server != "" {
+		var matched []config.Server
+		for _, s := range allServers {
+			if s.Name == opts.Server {
+				matched = append(matched, s)
+				break
+			}
+		}
+		if len(matched) == 0 {
+			return nil, fmt.Errorf("unknown server %q", opts.Server)
+		}
+		targets = matched
+	}
+
+	statePath := g.effectiveToolsStatePath()
+	var state *registry.ToolsState
+	if statePath != "" {
+		g.logger.Info("loading tools state", "path", statePath)
+		state = g.loadToolsState(statePath)
+	}
+
+	statuses := make([]ServerStatus, len(targets))
+	results := make([]mcp.Capabilities, len(targets))
+	okFlags := make([]bool, len(targets))
+
+	refreshStart := time.Now()
+	if len(targets) > 0 {
+		workers := opts.Concurrency
+		if workers <= 0 {
+			workers = maxProbeWorkers
+		}
+		if len(targets) < workers {
+			workers = len(targets)
+		}
+		g.logger.Info("starting tools refresh",
+			"servers", len(targets),
+			"workers", workers,
+			"timeout", timeout.String(),
+		)
+		jobs := make(chan int, len(targets))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					s := targets[i]
+					st := ServerStatus{
+						Name:     s.Name,
+						Protocol: s.Protocol,
+					}
+					if err := ctx.Err(); err != nil {
+						st.Err = err
+						statuses[i] = st
+						g.logger.Warn("refresh server canceled", "server", s.Name, "error", err)
+						continue
+					}
+					start := time.Now()
+					g.logger.Info("refreshing server", "server", s.Name, "protocol", s.Protocol)
+					probeCtx, cancel := context.WithTimeout(ctx, timeout)
+					caps, err := g.probeLogicalServerForceClose(probeCtx, s)
+					cancel()
+					durMs := time.Since(start).Milliseconds()
+					if err != nil {
+						st.Err = err
+						statuses[i] = st
+						g.logger.Warn("refresh server failed",
+							"server", s.Name,
+							"protocol", s.Protocol,
+							"duration_ms", durMs,
+							"error", err,
+						)
+						continue
+					}
+					results[i] = caps
+					okFlags[i] = true
+					st.Ready = true
+					st.Tools = len(caps.Tools)
+					st.Resources = len(caps.Resources)
+					st.Prompts = len(caps.Prompts)
+					statuses[i] = st
+					g.logger.Info("refreshed server",
+						"server", s.Name,
+						"protocol", s.Protocol,
+						"tools", st.Tools,
+						"resources", st.Resources,
+						"prompts", st.Prompts,
+						"duration_ms", durMs,
+					)
+				}
+			}()
+		}
+		for i := range targets {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+	}
+
+	var (
+		errs    []error
+		dirty   bool
+		okCount int
+	)
+	now := time.Now()
+	for i, s := range targets {
+		if !okFlags[i] {
+			errs = append(errs, fmt.Errorf("refresh server %s: %w", s.Name, statuses[i].Err))
+			continue
+		}
+		okCount++
+		g.registry.SetServer(s.Name, s.NamespacePrefix, results[i])
+		if state != nil {
+			state.Set(s, results[i], now)
+			dirty = true
+		}
+	}
+
+	if state != nil {
+		pruned := state.Prune(allServers)
+		if dirty || pruned || len(targets) == 0 {
+			if err := registry.SaveToolsState(statePath, state); err != nil {
+				errs = append(errs, fmt.Errorf("save tools state %q: %w", statePath, err))
+			} else {
+				g.logger.Info("saved tools state", "path", statePath, "servers", len(state.Servers), "pruned", pruned)
+			}
+		}
+	}
+
+	g.logger.Info("tools refresh complete",
+		"total", len(targets),
+		"ok", okCount,
+		"failed", len(targets)-okCount,
+		"duration_ms", time.Since(refreshStart).Milliseconds(),
+	)
+
+	if g.hub != nil && dirty {
+		for _, method := range []string{
+			"notifications/tools/list_changed",
+			"notifications/resources/list_changed",
+			"notifications/prompts/list_changed",
+		} {
+			if err := g.hub.Broadcast(mcp.Notification{
+				JSONRPC: mcp.JSONRPCVersion,
+				Method:  method,
+			}); err != nil {
+				g.logger.Warn("refresh notification failed", "method", method, "error", err)
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return statuses, errors.Join(errs...)
+	}
+	return statuses, nil
+}
+
+func (g *Gateway) loadToolsState(path string) *registry.ToolsState {
+	st, err := registry.LoadToolsState(path)
+	if err != nil {
+		g.logger.Warn("failed to load tools state; starting fresh", "path", path, "error", err)
+		return registry.NewToolsState()
+	}
+	return st
+}
+
+func (g *Gateway) syncToolsStateAfterReload(outcomes []reloadOutcome, active []config.Server) {
+	statePath := g.effectiveToolsStatePath()
+	if statePath == "" {
+		return
+	}
+	state := g.loadToolsState(statePath)
+	now := time.Now()
+	dirty := false
+	for _, out := range outcomes {
+		ch := out.change
+		switch ch.Kind {
+		case reload.Added, reload.Updated:
+			if out.ok {
+				state.Set(ch.After, out.caps, now)
+				dirty = true
+			}
+		case reload.Removed:
+			if out.ok && !out.keepLastGood {
+				state.Delete(ch.Name)
+				dirty = true
+			}
+		}
+	}
+	if state.Prune(active) {
+		dirty = true
+	}
+	if !dirty {
+		return
+	}
+	if err := registry.SaveToolsState(statePath, state); err != nil {
+		g.logger.Warn("failed to persist tools state after reload", "path", statePath, "error", err)
+	}
+}
+
 // probeLogicalServer probes instances of srv in order until one succeeds,
 // returning a single capability set for the logical server.
 func (g *Gateway) probeLogicalServer(ctx context.Context, srv config.Server) (mcp.Capabilities, error) {
+	return g.probeLogicalServerWithClose(ctx, srv, false)
+}
+
+// probeLogicalServerForceClose probes instances of srv and immediately stops
+// each spawned subprocess regardless of lazy_load.
+func (g *Gateway) probeLogicalServerForceClose(ctx context.Context, srv config.Server) (mcp.Capabilities, error) {
+	return g.probeLogicalServerWithClose(ctx, srv, true)
+}
+
+func (g *Gateway) probeLogicalServerWithClose(ctx context.Context, srv config.Server, forceClose bool) (mcp.Capabilities, error) {
 	instances := srv.ResolvedInstances()
 	var errs []error
 	for _, inst := range instances {
-		caps, err := g.manager.Probe(ctx, inst.Name)
+		var (
+			caps mcp.Capabilities
+			err  error
+		)
+		if forceClose {
+			caps, err = g.manager.ProbeAndClose(ctx, inst.Name)
+		} else {
+			caps, err = g.manager.Probe(ctx, inst.Name)
+		}
 		if err == nil {
 			return caps, nil
 		}

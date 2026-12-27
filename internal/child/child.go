@@ -402,20 +402,41 @@ func (m *Manager) Notify(ctx context.Context, server string, notif mcp.Notificat
 // Probe spawns the server if needed, queries tools/list, resources/list, and
 // prompts/list (ignoring MethodNotFound), and stops it immediately if lazy_load is true.
 func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, error) {
+	return m.probe(ctx, server, false)
+}
+
+// ProbeAndClose spawns the server if needed, queries tools/list, resources/list,
+// and prompts/list (ignoring MethodNotFound), and immediately stops/kills the
+// subprocess regardless of lazy_load so no idle window or process stays open.
+func (m *Manager) ProbeAndClose(ctx context.Context, server string) (mcp.Capabilities, error) {
+	return m.probe(ctx, server, true)
+}
+
+func (m *Manager) probe(ctx context.Context, server string, forceClose bool) (mcp.Capabilities, error) {
 	e, ok := m.lookup(server)
 	if !ok {
 		return mcp.Capabilities{}, fmt.Errorf("unknown server %q", server)
 	}
 
+	m.logger.Info("probe starting", "server", server, "protocol", e.cfg.Protocol, "force_close", forceClose)
 	client, err := m.acquire(ctx, e)
 	if err != nil {
+		m.logger.Warn("probe acquire failed", "server", server, "error", err)
 		return mcp.Capabilities{}, err
+	}
+
+	releaseAndStop := func(callErr error) {
+		m.release(e, client, callErr)
+		if forceClose || e.cfg.IsLazyLoad() {
+			m.stopIfIdle(e)
+		}
 	}
 
 	var caps mcp.Capabilities
 	probeMethods := []struct {
-		method string
-		parse  func(json.RawMessage) error
+		method   string
+		optional bool
+		parse    func(json.RawMessage) error
 	}{
 		{
 			method: "tools/list",
@@ -432,7 +453,8 @@ func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, e
 			},
 		},
 		{
-			method: "resources/list",
+			method:   "resources/list",
+			optional: true,
 			parse: func(raw json.RawMessage) error {
 				if len(raw) == 0 {
 					return nil
@@ -446,7 +468,8 @@ func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, e
 			},
 		},
 		{
-			method: "prompts/list",
+			method:   "prompts/list",
+			optional: true,
 			parse: func(raw json.RawMessage) error {
 				if len(raw) == 0 {
 					return nil
@@ -463,34 +486,41 @@ func (m *Manager) Probe(ctx context.Context, server string) (mcp.Capabilities, e
 
 	for i, pm := range probeMethods {
 		start := time.Now()
+		m.logger.Info("probe call", "server", server, "method", pm.method)
 		req := mcp.Request{
 			JSONRPC: mcp.JSONRPCVersion,
 			ID:      json.RawMessage(fmt.Sprintf("%d", i+1)),
 			Method:  pm.method,
 		}
 		resp, callErr := client.Call(ctx, req)
+		durMs := time.Since(start).Milliseconds()
 		m.metrics.RecordRequest(server, time.Since(start), callErr)
 		if callErr != nil {
-			m.release(e, client, callErr)
+			m.logger.Warn("probe call failed", "server", server, "method", pm.method, "duration_ms", durMs, "error", callErr)
+			releaseAndStop(callErr)
 			return mcp.Capabilities{}, fmt.Errorf("probe %s %s: %w", server, pm.method, callErr)
 		}
 		if resp.Error != nil {
 			if resp.Error.Code == mcp.MethodNotFound {
+				m.logger.Info("probe method not supported", "server", server, "method", pm.method, "duration_ms", durMs)
 				continue
 			}
-			m.release(e, client, nil)
+			if pm.optional {
+				m.logger.Warn("optional probe capability failed; skipping", "server", server, "method", pm.method, "duration_ms", durMs, "error", resp.Error)
+				continue
+			}
+			m.logger.Warn("probe rpc error", "server", server, "method", pm.method, "duration_ms", durMs, "error", resp.Error)
+			releaseAndStop(nil)
 			return mcp.Capabilities{}, fmt.Errorf("probe %s %s: %w", server, pm.method, resp.Error)
 		}
 		if err := pm.parse(resp.Result); err != nil {
-			m.release(e, client, nil)
+			releaseAndStop(nil)
 			return mcp.Capabilities{}, fmt.Errorf("probe %s %s decode: %w", server, pm.method, err)
 		}
+		m.logger.Info("probe call ok", "server", server, "method", pm.method, "duration_ms", durMs)
 	}
 
-	m.release(e, client, nil)
-	if e.cfg.IsLazyLoad() {
-		m.stopIfIdle(e)
-	}
+	releaseAndStop(nil)
 	return caps, nil
 }
 
@@ -705,6 +735,7 @@ func (m *Manager) stopIfIdle(e *entry) {
 
 	_ = c.Close()
 	m.syncResourceMetrics()
+	m.logger.Info("stopped child", "server", e.cfg.Name)
 }
 
 func (m *Manager) idleCandidates() []optimize.IdleCandidate {

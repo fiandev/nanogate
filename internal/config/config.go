@@ -116,7 +116,7 @@ type Server struct {
 	Headers         map[string]string `yaml:"headers"`
 	Cookies         map[string]string `yaml:"cookies"`
 	NamespacePrefix string            `yaml:"namespace_prefix"`
-	LazyLoad        *bool             `yaml:"lazy_load"`          // default true for stdio
+	LazyLoad        *bool             `yaml:"lazy_load"`          // default true for all servers
 	Strategy        string            `yaml:"strategy,omitempty"` // round_robin (default) | least_latency
 	HealthCheck     HealthCheck       `yaml:"health_check,omitempty"`
 	Security        Security          `yaml:"security,omitempty"`
@@ -195,7 +195,7 @@ func (s Server) ResolvedInstances() []Server {
 		if resolved.LazyLoad == nil {
 			resolved.LazyLoad = s.LazyLoad
 		}
-		if resolved.LazyLoad == nil && resolved.Protocol == "stdio" {
+		if resolved.LazyLoad == nil {
 			t := true
 			resolved.LazyLoad = &t
 		}
@@ -212,12 +212,12 @@ func firstNonEmpty(a, b string) string {
 }
 
 // IsLazyLoad returns whether the server should be lazily spawned.
-// Defaults to true for stdio servers and false for http servers when unset.
+// Defaults to true for all servers when unset.
 func (s Server) IsLazyLoad() bool {
 	if s.LazyLoad != nil {
 		return *s.LazyLoad
 	}
-	return s.Protocol == "stdio"
+	return true
 }
 
 // parseError marks YAML parse failures so Load can re-attach the file path
@@ -320,7 +320,7 @@ func (c *Config) Validate() error {
 			if err := validateEndpoint(inst.Name, inst); err != nil {
 				return err
 			}
-			if s.Instances[j].LazyLoad == nil && s.LazyLoad == nil && inst.Protocol == "stdio" {
+			if s.Instances[j].LazyLoad == nil && s.LazyLoad == nil {
 				t := true
 				s.Instances[j].LazyLoad = &t
 			}
@@ -436,6 +436,10 @@ func validateEndpoint(label string, s *Server) error {
 			if strings.TrimSpace(k) == "" {
 				return fmt.Errorf("server %s: cookie name must not be empty", label)
 			}
+		}
+		if s.LazyLoad == nil {
+			t := true
+			s.LazyLoad = &t
 		}
 	default:
 		return fmt.Errorf("server %s: invalid protocol %q", label, s.Protocol)

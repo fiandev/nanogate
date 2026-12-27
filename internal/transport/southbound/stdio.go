@@ -30,16 +30,19 @@ type StdioClient struct {
 	logger *slog.Logger
 	env    []string
 
-	mu         sync.Mutex
-	started    bool
-	closed     bool
-	closeErr   error
-	pending    map[string]chan mcp.Response
-	stdin      io.WriteCloser
-	cmd        *exec.Cmd
-	procCancel context.CancelFunc
-	stderrTail []string
-	stderrDone chan struct{}
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	cleaned     bool
+	closeErr    error
+	pending     map[string]chan mcp.Response
+	stdin       io.WriteCloser
+	cmd         *exec.Cmd
+	procCancel  context.CancelFunc
+	stderrTail  []string
+	stderrDone  chan struct{}
+	readersDone chan struct{}
+	readersLeft atomic.Int32
 
 	writeMu sync.Mutex
 	wg      sync.WaitGroup
@@ -78,6 +81,11 @@ func (c *StdioClient) Start(ctx context.Context) error {
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, c.cfg.Command, c.cfg.Args...)
 	cmd.Env = mergeEnv(baseEnv(), serverEnv(c.cfg.Env), c.env)
+	prepareProcess(cmd)
+	cmd.Cancel = func() error {
+		return killProcessTree(cmd)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -110,7 +118,10 @@ func (c *StdioClient) Start(ctx context.Context) error {
 	c.procCancel = procCancel
 	c.stderrTail = nil
 	stderrDone := make(chan struct{})
+	readersDone := make(chan struct{})
 	c.stderrDone = stderrDone
+	c.readersDone = readersDone
+	c.readersLeft.Store(2)
 	c.mu.Unlock()
 
 	c.wg.Add(2)
@@ -254,28 +265,52 @@ func (c *StdioClient) Notify(ctx context.Context, note mcp.Notification) error {
 	return nil
 }
 
-// Close terminates the child process, fails any pending requests, and waits for reader goroutines.
+const gracefulStopTimeout = 1 * time.Second
+
+// Close gracefully terminates the child process (stdin EOF + SIGTERM with a
+// short grace period before SIGKILL), fails any pending requests, and waits
+// for reader goroutines and the process to exit.
 func (c *StdioClient) Close() error {
 	c.mu.Lock()
-	if c.closed {
+	if c.cleaned {
 		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
+	c.cleaned = true
 	if c.closeErr == nil {
 		c.closeErr = ErrClientClosed
 	}
 	stdin := c.stdin
 	cancel := c.procCancel
 	cmd := c.cmd
+	readersDone := c.readersDone
 	c.failPendingLocked()
 	c.mu.Unlock()
 
+	var descendants []int
+	if cmd != nil {
+		descendants = snapshotProcessTree(cmd)
+	}
 	if stdin != nil {
 		_ = stdin.Close()
 	}
+	if cmd != nil {
+		_ = terminateProcessTree(cmd, descendants...)
+		if readersDone != nil {
+			timer := time.NewTimer(gracefulStopTimeout)
+			select {
+			case <-readersDone:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+	}
 	if cancel != nil {
 		cancel()
+	}
+	if cmd != nil {
+		_ = killProcessTree(cmd, descendants...)
 	}
 	c.wg.Wait()
 	if cmd != nil {
@@ -297,8 +332,15 @@ func (c *StdioClient) writeLine(w io.Writer, v any) error {
 	return err
 }
 
+func (c *StdioClient) markReaderDone() {
+	if c.readersLeft.Add(-1) == 0 && c.readersDone != nil {
+		close(c.readersDone)
+	}
+}
+
 func (c *StdioClient) readStdout(r io.Reader, stderrDone <-chan struct{}) {
 	defer c.wg.Done()
+	defer c.markReaderDone()
 	br := bufio.NewReader(r)
 
 	for {
@@ -372,6 +414,7 @@ const maxStderrLines = 10
 
 func (c *StdioClient) readStderr(r io.Reader, stderrDone chan<- struct{}) {
 	defer c.wg.Done()
+	defer c.markReaderDone()
 	defer close(stderrDone)
 	br := bufio.NewReader(r)
 	for {
