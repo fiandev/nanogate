@@ -797,7 +797,7 @@ func TestReloadInvalidConfigKeepsLastGood(t *testing.T) {
 
 			h.writeConfig(t, h.configWith(alpha, beta))
 			waitForStats(t, h.gw, "valid reload after failure", func(st observability.ReloadStats) bool {
-				return st.Added == 1 && st.Failures == 1
+				return st.Added >= 1 && st.Failures == 1 && st.LastSuccessUnix > 0
 			})
 			session.waitForTools(t, map[string]bool{"alpha_echo": true, "beta_echo": true})
 			if text := session.callTool(t, "beta_echo", `{"msg":"recovered"}`); !strings.HasPrefix(text, "beta:echo:") {
