@@ -1,0 +1,194 @@
+name: COPR
+
+# Build SRPM and publish RPM packages to Fedora COPR.
+# Triggered automatically on release tags (v*) from master, or manually via workflow_dispatch.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version without leading 'v' (empty = derive from tag/git)"
+        required: false
+        type: string
+        default: ""
+      chroots:
+        description: "Comma- or space-separated COPR chroots (empty = default matrix)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Build and upload SRPM artifact only (do not submit to COPR)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: copr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEFAULT_CHROOTS: >-
+    fedora-43-x86_64
+    fedora-43-aarch64
+    fedora-44-x86_64
+    fedora-44-aarch64
+    fedora-45-x86_64
+    fedora-45-aarch64
+    epel-9-x86_64
+    epel-9-aarch64
+    epel-10-x86_64
+    epel-10-aarch64
+    centos-stream-9-x86_64
+    centos-stream-10-x86_64
+
+jobs:
+  copr:
+    name: Build SRPM & submit to COPR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Guard - release tag must be on master
+        if: github.event_name == 'push'
+        run: |
+          git fetch origin master
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "::error::Tag ${{ github.ref_name }} is not on master. Create the tag from master: git tag ${{ github.ref_name }} master"
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install RPM build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          python3 -m pip install --user --upgrade copr-cli
+
+      - name: Resolve version
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+              VERSION="${{ github.ref_name }}"
+            else
+              VERSION="$(git describe --tags --abbrev=0 2>/dev/null || echo '0.0.0')"
+            fi
+          fi
+          VERSION="${VERSION#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.~+-][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Invalid RPM version: $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved package version: $VERSION"
+
+      - name: Prepare vendored source tarball & build SRPM
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          RPMTOP="${RUNNER_TEMP}/rpmbuild"
+          STAGE="${RUNNER_TEMP}/nanogate-${PKG_VERSION}"
+          rm -rf "$RPMTOP" "$STAGE"
+          mkdir -p "$RPMTOP"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} "$STAGE"
+
+          # Vendor Go dependencies so COPR mock builds work without internet access.
+          go mod vendor
+
+          tar -cf - \
+            --exclude='./.git' \
+            --exclude='./bin' \
+            --exclude='./dist' \
+            --exclude='./docs/node_modules' \
+            --exclude='./docs/.astro' \
+            --exclude='./docs/dist' \
+            --exclude='./.env' \
+            --exclude='./.env.*' \
+            --exclude='./nanogate.yaml' \
+            --exclude='./.nanogate-tools.json' \
+            . | tar -xf - -C "$STAGE"
+
+          tar -czf "${RPMTOP}/SOURCES/nanogate-${PKG_VERSION}.tar.gz" \
+            -C "${RUNNER_TEMP}" "nanogate-${PKG_VERSION}"
+
+          cp packaging/nanogate.spec "${RPMTOP}/SPECS/nanogate.spec"
+          sed -i "s/^Version:.*/Version:        ${PKG_VERSION}/" "${RPMTOP}/SPECS/nanogate.spec"
+
+          rpmbuild -bs \
+            --define "_topdir ${RPMTOP}" \
+            --define "dist %{nil}" \
+            "${RPMTOP}/SPECS/nanogate.spec"
+
+          SRPM_PATH="$(find "${RPMTOP}/SRPMS" -maxdepth 1 -name '*.src.rpm' | head -n 1)"
+          if [ -z "$SRPM_PATH" ]; then
+            echo "::error::No SRPM produced"
+            exit 1
+          fi
+          echo "SRPM created: $SRPM_PATH"
+          cp "$SRPM_PATH" "${RUNNER_TEMP}/"
+          echo "srpm_name=$(basename "$SRPM_PATH")" >> "$GITHUB_ENV"
+
+      - name: Upload SRPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanogate-srpm-${{ steps.meta.outputs.version }}
+          path: ${{ runner.temp }}/*.src.rpm
+          retention-days: 14
+
+      - name: Submit build to Fedora COPR
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        env:
+          COPR_LOGIN: ${{ secrets.COPR_LOGIN }}
+          COPR_USERNAME: ${{ secrets.COPR_USERNAME }}
+          COPR_TOKEN: ${{ secrets.COPR_TOKEN }}
+          COPR_HUB: ${{ secrets.COPR_HUB }}
+          COPR_PROJECT: ${{ vars.COPR_PROJECT || secrets.COPR_PROJECT }}
+          INPUT_CHROOTS: ${{ inputs.chroots }}
+        run: |
+          set -euo pipefail
+          for var in COPR_LOGIN COPR_USERNAME COPR_TOKEN COPR_PROJECT; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Required secret/variable '$var' is not set."
+              exit 1
+            fi
+          done
+
+          HUB="${COPR_HUB:-https://copr.fedorainfracloud.org}"
+          mkdir -p "${HOME}/.config"
+          umask 077
+          cat > "${HOME}/.config/copr" <<EOF
+          [copr-cli]
+          login = ${COPR_LOGIN}
+          username = ${COPR_USERNAME}
+          token = ${COPR_TOKEN}
+          copr_url = ${HUB}
+          EOF
+
+          RAW_CHROOTS="${INPUT_CHROOTS:-$DEFAULT_CHROOTS}"
+          RAW_CHROOTS="${RAW_CHROOTS//,/ }"
+          CHROOT_ARGS=()
+          for c in $RAW_CHROOTS; do
+            CHROOT_ARGS+=(--chroot "$c")
+          done
+
+          export PATH="${HOME}/.local/bin:${PATH}"
+          copr-cli build \
+            --nowait \
+            "${CHROOT_ARGS[@]}" \
+            "${COPR_USERNAME}/${COPR_PROJECT}" \
+            "${RUNNER_TEMP}/${srpm_name}"
